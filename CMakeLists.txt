@@ -28,7 +28,6 @@ add_executable(LinkHelmExp WIN32
     src/net_control.cpp
     src/tray.cpp
     src/file_transfer.cpp
-    src/ft_receiver.cpp
     src/exp_socks5.cpp
     src/exp_engine.cpp
 )

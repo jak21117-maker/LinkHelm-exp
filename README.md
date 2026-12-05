@@ -1,19 +1,16 @@
 # LinkHelm-exp
 
-**v0.5.0 — everything the beta0.4.0 baseline grew into: app-level DNS stack, anti-cheat-friendly transparent transport, phone-liveness watchdog**
+**v0.6.0 — unified DNS scheduling, efficient shared execution, and clear connection statistics**
 
-> ### What's new since beta0.4.0 (consolidated)
-> - **DNS stack, entirely in-app** — UDP:53 is intercepted by WinDivert and relayed over SOCKS5 TCP DNS; the system/adapter DNS configuration is never modified and needs no restore. On top of that: an in-app response cache (TTL-clamped 30–300 s, negative replies never cached) and a connection pool of up to 8 healthy SOCKS5 links with idle redial — together they fix the connection flood that overwhelmed the phone and caused the intermittent fast/slow behaviour and DNS/CONNECT timeouts.
-> - **Anti-cheat-friendly transparent transport** — protected / anti-cheat processes ride the same relay as every other application: no DLL injection, no system proxy, no virtual adapter, no per-process local loopback listener, and a traffic profile indistinguishable from ordinary traffic (same egress, same SOCKS5 framing, no flow-specific markers). Optional per-process routing modes are available via `RelayMode` (`0` = all-relay default, `1`/`2` = split modes) and the process list is extendable via `linkhelm_direct_exes.txt`.
-> - **Phone-liveness watchdog (new in v0.5.0)** — the PC probes the phone every 10 s with a real SOCKS5 CONNECT to a public resolver (works even with zero active flows). Three consecutive strikes — phone app closed, out of range, or no signal — trigger an automatic disconnect and the UI resets to "not connected" (no auto-reconnect; you reconnect manually).
-> - **Steam++ / Watt Toolkit coexistence** — Steam++'s `127.0.0.1` loopback leg is never captured, and its upstream rides the same transparent relay as everything else, so the accelerator works alongside LinkHelm in either system-proxy or hosts mode.
-> - **Optional short handshake** — `FastHandshake=1` pipelines the SOCKS5 greeting + auth + CONNECT into one send (protocol-safe against the phone's fixed-byte parser); default off.
-> - **Quieter logs** — periodic stats cadence 30 s → 60 s; per-flow failure noise reduced.
-> - **Bugfix** — escaped registry path in the optional logon startup entry.
+> ### What's new from v0.5.0 to v0.6.0
+> - **Unified DNS scheduling** — one shared DNS entry point on each side for query building, reply matching and probing; the UI, watchdog and phone host service call it directly. Unsigned transaction IDs and a correct opcode mask are used for validation, and one diagnostic pass reuses a single SOCKS5 UDP association.
+> - **Runtime efficiency** — a shared child-process runner with bounded output draining and a timeout; table-driven stats; cached UI controls and fonts; no whole-map metrics copy on the phone reject path. Each handshake stage is bounded by one monotonic deadline.
+> - **Clearer statistics and logs** — target-side failures (upstream timeout / refused / unreachable) are separated from proxy-link errors; a cancelled dial is not counted as a failure; default logs show a concise periodic summary with per-flow reasons in the detailed log.
+> - **Android** — versionName v0.6.0, versionCode 91; same SOCKS5 Host data plane and signing identity as the mainline app.
 >
 > Full details in [RELEASE_NOTES.md](RELEASE_NOTES.md).
 
-**Baseline: beta0.4.0 — experimental branch: transparent proxying without a virtual adapter (WinDivert + SOCKS5), rebuilt from the LinkHelm 1.1.3 baseline**
+**Baseline: v0.5.0 — experimental branch: transparent proxying without a virtual adapter (WinDivert + SOCKS5), rebuilt from the LinkHelm 1.1.3 baseline**
 
 This repository is an independent experimental branch of LinkHelm. The source baseline is **v1.1.3** (`backup_v1.1.3/`: UI polish, reconnect governance, ICS, and file transfer are kept as-is); Wintun+lwIP and the store booster are removed, and the data plane is replaced with WinDivert+SOCKS5 (relay layer aligned with the ProxyBridge architecture).
 
@@ -21,7 +18,7 @@ This is an independent experimental branch of the LinkHelm v1.1.x C++ desktop cl
 
 ## Differences from the mainline (LinkHelm 1.1.3)
 
-| Item | Mainline LinkHelm 1.1.3 | LinkHelm-exp v0.5.0 |
+| Item | Mainline LinkHelm 1.1.3 | LinkHelm-exp v0.6.0 |
 |---|---|---|
 | Data plane | Wintun (TUN) → hev-socks5-tunnel (lwIP) → SOCKS5 | WinDivert intercept → local TCP reflection bridge / SOCKS5 UDP ASSOCIATE → SOCKS5 |
 | Virtual adapter | LinkHelm-IwIP (lwIP adapter) | **None** |
@@ -47,7 +44,7 @@ UDP:  App datagram → WinDivert capture → session by source endpoint
       → WinDivert inbound reinject
 ```
 
-The TCP reflection scheme is inspired by okatodev/wfp-divert (MIT, source snapshot in `wfp-divert-ref/`), with the P0 issues from the architecture study fixed:
+The TCP reflection scheme is inspired by okatodev/wfp-divert (MIT), with the P0 issues from the architecture study fixed:
 
 1. The SOCKS5 client implements **method 0x02 username/password auth** (wfp-divert only had 0x00);
 2. The UDP ASSOCIATE handshake **does not hold a global lock** (a slow handshake does not block other UDP flows);
@@ -56,7 +53,7 @@ The TCP reflection scheme is inspired by okatodev/wfp-divert (MIT, source snapsh
 
 ## Routing strategy (does not modify the route table)
 
-**The engine never touches the system route table.** An early iteration tried `0.0.0.0/1 + 128.0.0.0/1` half-routes; field logs showed "half default route add failed err 0" yet WinDivert still captured 30+ TCP — meaning a usable route already existed, so the half-route was both unnecessary and left a real routing black hole after a hard kill.
+**The engine never touches the system route table.** The default route is not replaced; a half-route via the phone is added only when no usable egress route exists and is removed on disconnect. WinDivert capture is independent of the route table.
 
 On Start the engine only does **read-only diagnostics**: `GetBestRoute` compares the phone link's egress interface with 1.1.1.1, prints `ENGINE_ROUTE_SNAPSHOT` (including whether a legacy `LinkHelm-IwIP` / Wintun virtual adapter is detected, with `ENGINE_BASELINE_WARN`). EXP **does not** disable, rename, or re-route any adapter. All public TCP/UDP is taken over by the WinDivert NETWORK layer; NCSI probing shares the same capture path.
 
@@ -95,11 +92,12 @@ Running requires **Administrator rights** (to load WinDivert64.sys). Windows 10/
 ## Directory
 
 ```
-backup_v1.1.3_src/   full unmodified backup of the mainline v1.1.3 C++ sources
-src/                 exp working sources (trimmed app_main + new exp_engine/exp_socks5)
-wfp-divert-ref/      wfp-divert source snapshot (MIT, study reference)
-windivert/           WinDivert headers and runtime files
-docs/                architecture docs (this README is the docs/ARCHITECTURE summary)
+src/          PC sources (app_main / exp_engine / exp_socks5 / net_control / file_transfer / tray)
+tests/        selftest and probe tools
+android/      phone-side SOCKS5 host (Kotlin)
+windivert/    WinDivert headers and runtime files
+engine/       linkhelm_ics.exe (ICS helper launched by app_main)
+ci/           debug keystore used for local signed builds
 ```
 
 ## Field diagnosis: run `socks5_probe.exe` first (no admin needed)
@@ -112,7 +110,7 @@ tests\socks5_probe.exe 192.168.49.1 8080 <account> <password>
 
 It changes no route / adapter / DNS / registry, loads no WinDivert driver, and only prints: whether auth and TCP CONNECT succeed, the `BND.ADDR/BND.PORT` returned by `UDP ASSOCIATE`, the actual UDP return source port and ATYP/FRAG, and the return code of the production `ExpSocks5UdpRecv`. Credentials are passed only on the command line — never printed, never logged.
 
-This output distinguishes three problems at once: the phone not opening UDP relay at all (ASSOCIATE fails or no reply in 4 s), the phone's return port differing from `BND.PORT` (an early build would permanently kill the receive thread; the current build is compatible), or a non-standard return ATYP/FRAG. This is exactly the unknown the architecture review kept flagging — "prove it with real measurements, do not assume the phone SOCKS5 is fully standard".
+This output distinguishes three conditions at once: the phone not opening UDP relay (ASSOCIATE fails or no reply in 4 s), the phone's return port differing from `BND.PORT` (the relay accepts both forms), or a non-standard return ATYP/FRAG. This is exactly the unknown the architecture review kept flagging — "prove it with real measurements, do not assume the phone SOCKS5 is fully standard".
 
 ## Field acceptance step 1: `driver_probe.exe` (needs admin)
 
@@ -129,55 +127,70 @@ Also bundled: `tests/egress_compare.ps1` (read-only, 5-round comparison of expli
 
 ## Changelog
 
-### v0.5.0 — consolidated changes since beta0.4.0
+### v0.6.0 — changes since v0.5.0
 
-**DNS (PC, entirely in-app; system DNS untouched)**
-- UDP:53 intercepted by WinDivert and relayed over SOCKS5 TCP DNS; no netsh, no adapter changes, nothing to restore. `SystemDnsProxy=1` restores the legacy loopback+netsh behaviour.
-- In-app DNS response cache (TTL-clamped 30–300 s, patched transaction ID, negative replies never cached, cleared on reconnect).
-- DNS connection pool: up to 8 healthy SOCKS5 links reused across queries with idle redial — removes the per-query connection flood that saturated the phone and caused DNS/CONNECT timeouts.
+**Unified DNS scheduling (both sides)**
+- Each side now has one DNS control entry point for query building, reply
+  matching and probing; the UI, the watchdog and the host service call it
+  directly instead of maintaining separate protocol paths.
+- Reply validation uses unsigned transaction IDs and the correct opcode mask.
+  One diagnostic pass reuses a single SOCKS5 UDP association across candidates;
+  a generation guard prevents stale workers from injecting old results.
 
-**Anti-cheat-friendly transport (PC)**
-- All processes — including anti-cheat / protected ones — are relayed identically: kernel-level capture and reflection only, no DLL injection, no system proxy, no virtual adapter, and no flow-specific traffic markers. The on-the-wire profile is indistinguishable from ordinary relayed traffic.
-- `RelayMode` policy: `0` (default) all-relay; `1`/`2` optional per-process split modes; `linkhelm_direct_exes.txt` extends the process list.
+**Runtime efficiency**
+- A shared child-process runner (netsh / service / route) with bounded output
+  draining, a timeout and an exit code replaces duplicated launch-and-wait code.
+- Table-driven stats fields, cached UI controls and fonts, and no whole-map
+  metrics copy on the phone reject path. Each handshake stage is bounded by one
+  monotonic deadline; warnings are throttled per category.
 
-**Phone-liveness watchdog (PC, new)**
-- A dedicated monitor probes the phone every 10 s with a real SOCKS5 CONNECT to a public resolver — covering "app closed", "out of range / no signal", and "cellular uplink down", even when `tcp=0` (no active flows).
-- Three consecutive failed probes trigger an automatic disconnect; the UI resets to "not connected" and does not auto-reconnect (manual reconnect resumes). `PhoneLiveness=0` disables it; `ProbeIntervalSec` / `ProbeStrikes` tune it.
-
-**Misc (PC)**
-- Steam++ / Watt Toolkit coexistence: loopback traffic is never captured; the accelerator's upstream rides the same transparent relay (works in system-proxy and hosts modes).
-- Optional pipelined SOCKS5 handshake (`FastHandshake=1`, default off) — greeting + auth + CONNECT coalesced into one send; protocol-safe against the phone's fixed-byte reader.
-- Quieter logs: periodic stats 30 s → 60 s.
-- Bugfix: escaped registry path in the optional logon startup entry.
+**Clearer statistics and logs**
+- Target-side failures (upstream timeout / refused / unreachable) are counted
+  separately from proxy-link errors (phone unreachable, authentication,
+  protocol).
+- A cancelled dial — including a successful dial overtaken by Stop — is
+  recorded as cancelled, never as a failed connection.
+- Default logs show a periodic summary (`connected`, `upstream_fail`,
+  `cancelled`, `proxy_error`, `admission_reject`); per-flow reasons stay in the
+  detailed log.
 
 **Android**
-- versionName v0.5.0, versionCode 78. The phone-side SOCKS5 Host data plane is unchanged from the shared LinkHelm host app; CI signs the APK with the same keystore as the mainline.
+- versionName **v0.6.0**, versionCode 91. The phone-side SOCKS5 Host data plane
+  and signing identity are unchanged from the mainline app.
 
-**Verification (honest scope)**
-- PC: clean build; self-test 17/17; routing/liveness policy tests 16/16; real-phone SOCKS5 CONNECT + UDP ASSOCIATE probes and the liveness probe both verified against a live phone (online → ONLINE, unroutable address → OFFLINE).
-- The WinDivert driver layer itself is judged only by `tests/driver_probe.exe` on the target PC (needs admin).
+**Verification**
+- PC: clean syntax check; self-test **40/40**; relay policy tests **15/15**;
+  main executable linked.
+- Android: `assembleRelease` succeeded; APK signed and verified with v2/v3.
+- Driver-level and live-device checks remain the user's own acceptance step
+  (`driver_probe.exe`, real-phone run).
 
-### beta0.4.0 — baseline tag: fix "good connections wrongly killed" (control-plane timeout 15 s) + remove redundant retry + trim logs + shared signing identity
+### v0.5.0 — baseline release
 
-**Root cause of the "good links occasionally killed" bug (field logs).**
-The PC control plane set `SO_RCVTIMEO = 6000 ms` on the SOCKS5 control socket, while the phone's upstream dial budget is `connectTimeoutMs = 15000 ms` (`ProxyServer.kt`). A slow cellular upstream dial that completes between 6 s and 15 s was reset by the PC at exactly 6 s with `CONNECT_REPLY_MISSING [WSA 10060]` — i.e. the PC killed a connection the phone would have opened successfully. This was the dominant source of the high `TCP fail` count in the field logs.
+**DNS (PC, entirely in-app; system DNS untouched)**
+- UDP:53 intercepted by WinDivert and relayed over SOCKS5 TCP DNS; no netsh,
+  no adapter changes, nothing to restore (`SystemDnsProxy=1` keeps the legacy
+  loopback behaviour).
+- In-app DNS response cache (TTL-clamped 30–300 s, patched transaction ID,
+  negative replies never cached, cleared on reconnect).
+- DNS connection pool: up to 8 healthy SOCKS5 links reused across queries with
+  idle redial, replacing per-query connection churn.
 
-**PC — control-plane timing**
-- Raised the control-plane receive timeout `6000 ms → 15000 ms` in `exp_socks5.cpp` (`DialWithTimeout`), matching the phone's 15 s upstream dial budget. The application's own SYN retransmission is the natural retry, so a single blocking dial now covers the phone's full dial window.
-- Removed the redundant 2× retry loop in `exp_engine.cpp` `TcpWorker`. A single blocking dial is sufficient; the previous retry only doubled the slot-hold time for exactly the slow links we were trying to stop killing.
+**Transport (PC)**
+- All processes, including protected ones, are relayed identically: kernel-level
+  capture and local reflection only — no DLL injection, no system proxy, no
+  virtual adapter and no per-flow traffic markers. `RelayMode` offers optional
+  per-process split routing; `linkhelm_direct_exes.txt` extends the process list.
+- Phone-liveness watchdog: a dedicated monitor probes the phone every 10 s with
+  a real SOCKS5 CONNECT; three consecutive misses reset the UI to "not
+  connected" without auto-reconnect. `PhoneLiveness=0` disables it.
+- Steam++ / Watt Toolkit coexistence; optional pipelined handshake
+  (`FastHandshake=1`, default off); periodic stats cadence 60 s.
 
-**PC — logging**
-- `StatsIntervalSec` default stays 30 s (the 30 s `WarnLog` throttle remains). With the 15 s control budget, slow-but-valid dials are no longer counted as failures, so per-flow failure noise drops further.
+**Android**
+- versionName v0.5.0, versionCode 78, signed by CI with the same keystore as
+  the mainline app.
 
-**Android — signing**
-- Built UNSIGNED locally and signed by CI with the **same keystore as the main LinkHelm app** (`linkhelm_repo/ci/debug.keystore`, alias `androiddebugkey`, SHA-256 `9E:48:BA:9F:…:C4:B1`). Shares LinkHelm's developer identity; the "developer identity unverified" warning does not apply. versionCode 68, versionName beta0.4.0.
-
-**Verification (local, honest scope)**
-- PC: `cmake --build` clean; self-test 17/17 (beta0.4.0); exe carries 4× `beta0.4.0`.
-- Android: `assembleRelease` BUILD SUCCESSFUL; `apksigner` confirms Signer#1 SHA-256 equals the 1.1.3 APK exactly.
-- End-to-end not reproduced here (phone offline, WinDivert needs admin).
-
-Earlier internal iterations were never published and are intentionally not documented here — see git history for details.
 
 ---
 
@@ -197,7 +210,7 @@ LinkHelm-exp is an experimental branch of LinkHelm. Development and maintenance 
 LinkHelm-exp is an experimental branch of [LinkHelm](https://github.com/jak21117-maker/LinkHelm). The data plane is rebuilt on top of these open-source projects — studied, adapted, and shipped:
 
 - **WinDivert** by basil00 (LGPL-2.1/GPL-2.0 dual license) — the kernel-level capture/reinject foundation this branch runs on: <https://reqrypt.org/windivert.html> · <https://github.com/basil00/WinDivert>
-- **okatodev/wfp-divert** (MIT) — the TCP reflection scheme; the source snapshot is shipped in `wfp-divert-ref/`: <https://github.com/okatodev/wfp-divert>
+- **okatodev/wfp-divert** (MIT) — the TCP reflection scheme studied for this branch: <https://github.com/okatodev/wfp-divert>
 - **InterceptSuite/ProxyBridge** (MIT) — relay architecture reference: TCP NAT/conntrack lifecycle, per-endpoint underlay exclusion, adaptive concurrency: <https://github.com/InterceptSuite/ProxyBridge>
 
 The phone-side SOCKS5 Host is 100% the mainline LinkHelm host app — unchanged.

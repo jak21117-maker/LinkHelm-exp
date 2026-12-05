@@ -5,6 +5,7 @@ import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.io.Closeable
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -112,13 +113,8 @@ class ProxyServer internal constructor(
 
     internal constructor(config: Config) : this(config, ProxyLogger { _, _, _ -> })
 
-    // v1.5.0: var with private set — the turbo-mode toggle resizes the
-    // RUNNING pool live (applyTurboMode), so every reader (active-connection
-    // ceiling, congestion detector, reject logging) follows without a share
     // restart. Reference swap is atomic; single-writer (UI main thread).
-    // v1.5.44: @Volatile — applySocksCredentials swaps credentials live from
     // the settings page; without it handshake threads could keep seeing a
-    // stale Config ("changed password has no effect").
     @Volatile
     internal var config: Config = config
         private set
@@ -133,9 +129,6 @@ class ProxyServer internal constructor(
         // Wi-Fi Direct /24 so devices on other networks cannot use the open proxy.
         val allowedClientRanges: List<String> = emptyList(),
         val coreThreads: Int = 16,
-        // beta1.0.51: ONE shared session budget — TCP and UDP are NO LONGER
-        // rationed against each other (user contract: "TCP 和 UDP 不设比例").
-        // Totals: STANDARD 800 / TURBO 1400; per device floats 350-400.
         val maxThreads: Int = 896,
         val maxConnectionsPerClient: Int = 375,
         // Global session budget = TCP sessions + UDP-association control
@@ -155,16 +148,7 @@ class ProxyServer internal constructor(
         val handshakeTimeoutMs: Int = 15_000,
         // v1.5.4: 60s -> 30s. This is ONLY the liveness poll slice (soTimeout
         // on the client/target sockets): each timeout is a harmless wakeup
-        // that checks whether the peer is still there — established sessions
-        // are NEVER reaped for idleness (v1.4.9 contract below). Halving it
-        // means a vanished client's sockets/quota are released in <=30s
-        // instead of <=60s, which keeps the per-device 350-400 session quota
-        // from piling up during PC-side retry storms (v1.5.38 lesson).
-        // connectTimeoutMs deliberately UNCHANGED (15s) — shortening it would
-        // turn legitimately slow upstream dials into false failures.
         val socketPollIntervalMs: Int = 30_000,
-        // beta1.0.3: established-but-idle TCP sessions are reclaimed after 3h
-        // (field table: default 3h, experimental 6h in TURBO; every real
         // send/receive refreshes the timer). Active sessions are NEVER
         // reaped; this only bounds socket/FD waste from long-dead lobbies.
         val tcpIdleTimeoutMs: Long = 10_800_000L,
@@ -172,29 +156,14 @@ class ProxyServer internal constructor(
         // beta1.0.3: UDP target-endpoint idle reclamation. Field guidance:
         // start measuring at 300s; interactive/video UDP flows tolerate 600-900s.
         val udpIdleTimeoutMs: Long = 300_000L,
-        // v1.4.9: how long the ≥3-device fair-share tier is HELD after the
-        // last ≥3 observation, so a device briefly dropping its last connection
-        // does not flip the ceiling for everyone (report section 4.1 debounce).
         val quotaDebounceMs: Long = 30_000L,
-        // beta1.0.51: NEW-connection per-device ceiling while the shared
-        // session budget is congested (≥95% for 15s enters, <95% for 5min
         // exits). User contract: 拥堵时 300 — and never below the
-        // full-pressure floor of 200 (PRESSURE_MIN_QUOTA_PER_DEVICE). Normal
         // usage never touches this; it only applies when the shared budget
-        // is nearly saturated.
         val congestionQuotaPerClient: Int = 300,
-        // v1.5.2 (LinkHelm dual-lane): optional SECOND listening socket for
-        // the Windows lane router's standby lane. 0 = disabled (legacy single
-        // port). Both accept loops feed the SAME executor and the SAME
         // global/per-IP admission budget — the standby port is never a second
         // quota. Its accept loop is degradable: a failure there only closes
-        // that socket, never the primary service. Semantics: -1 = disabled
-        // (legacy single port, default), 0 = OS-assigned standby port (tests),
-        // 1..65535 = explicit standby port (HostService passes 8082).
         val secondaryPort: Int = -1,
         val udpCleanupIntervalMs: Long = 120_000L,
-        // v1.5.32: briefly wait for a slot on burst instead of refusing outright.
-        // 0 = refuse immediately (tests / legacy behaviour). The wait runs on a
         // worker thread; the accept loop never blocks.
         val quotaWaitMs: Long = 0L,
         // v1.5.43: SOCKS5 credentials (RFC 1929) — the handshake must provide and pass them.
@@ -236,13 +205,11 @@ class ProxyServer internal constructor(
 
     internal data class Metrics(
         val activeConnections: Int,
-        val totalConnections: Int,
         val rejectedConnections: Int,
         val activeTcpSessions: Int,
         val activeUdpAssociations: Int,
         // beta1.0.51: TCP + UDP together — the number the shared session
         // budget and the PROTECT detector actually see.
-        val activeSessions: Int,
         val activeByClient: Map<String, Int>,
         val executorActiveThreads: Int,
         val executorPoolSize: Int
@@ -256,24 +223,13 @@ class ProxyServer internal constructor(
     private val pipeSequence = AtomicInteger(0)
 
     private val activeConnections = AtomicInteger(0)
-    private val totalConnections = AtomicInteger(0)
     private val rejectedConnections = AtomicInteger(0)
 
     private val activeByClient = ConcurrentHashMap<String, AtomicInteger>()
 
-    // v1.5.45 (beta1.0.1): UDP associations get their OWN admission budget
-    // (global + per-device). One UDP association costs a relay socket, a
-    // receive thread and one response thread per target — previously
-    // unbounded, which is how "compat mode" turned into a thread explosion.
     private val activeUdpGlobal = AtomicInteger(0)
     private val activeUdpByClient = ConcurrentHashMap<String, AtomicInteger>()
 
-    // beta1.0.51: the fixed per-device tiers are REPLACED by ONE shared
-    // session budget (TCP + UDP together, no ratio): a fair-share formula
-    // (global budget spread across live devices, floored at 200 — 资源占满时
-    // 最少两百) plus a slowly stepped dynamic per-device quota floating
-    // 350-400 in BOTH modes. See perClientQuotaFor and the quota sampler in
-    // start().
 
     /**
      * beta1.0.51: ONE shared per-device NEW-session quota for BOTH modes
@@ -285,57 +241,33 @@ class ProxyServer internal constructor(
      */
     @Volatile internal var dynamicPerDeviceQuota: Int = PER_DEVICE_START
 
-    // beta1.0.51: extreme-pressure (PROTECT) sustain timers. PROTECT engages
     // only after sessions stay ≥95% of the shared budget for 15s (filters
     // short CPU spikes), and relaxes only after <95% holds for 5min (user
-    // contract: 低于 95% 持续 5min 退出) — no flapping at the edge.
     private val highPressureSinceMs = AtomicLong(0L)
     private val lowPressureSinceMs = AtomicLong(0L)
 
-    // beta1.0.51: the ONE shared session budget (user contract: 总数 800 /
-    // 1400, TCP 和 UDP 不设比例). Every admitted session — a TCP CONNECT or
-    // a UDP association (its control connection AND the association slot) —
-    // holds exactly one tick here. The global ceiling and the PROTECT
     // detector read THIS counter, so the two types can never starve each
     // other; the per-type counters remain for metrics/reporting only.
     private val activeSessions = AtomicInteger(0)
 
-    // v1.4.9: rejections counted by cause (regression report §4.2) instead of
-    // one anonymous number — surfaces whether pressure comes from the global
-    // worker cap, the per-IP quota, or executor saturation.
     private val rejectedGlobalLimit = AtomicLong(0)
     private val rejectedPerClientLimit = AtomicLong(0)
     private val rejectedPoolSaturated = AtomicLong(0)
 
-    // beta1.0.51: the ONE network-side pressure tuning (user contract:
     // "only under extreme congestion; never in normal operation"). When the
-    // shared session budget stays ≥95% for 15s, NEW-session per-device
-    // admission is tightened to config.congestionQuotaPerClient (300 —
     // 拥堵时 300, never below the 200 floor); it relaxes after <95% holds
-    // for 5min. Idle path cost: one atomic read per accepted socket.
-    // Established sessions are NEVER touched, handshake/self-test cadence
-    // unchanged — normal usage is unaffected.
     internal val congestionActive = AtomicBoolean(false)
 
     companion object {
-        // beta1.0.51: thread ceilings track the session profiles below
-        // (sessions + accept/UDP-cleanup reserve). STANDARD 800 sessions /
-        // TURBO 1400 (user contract: 普通模式总数 800、强力模式 1400).
         const val NORMAL_MAX_THREADS = 896
         const val TURBO_MAX_THREADS = 1536
 
-        // beta1.0.51: ONE shared per-device session budget, floating 350-400
-        // (user contract: 单设备 350-400 浮动), stepped ±5 per 30s sampler.
-        // Applies to BOTH modes and to TCP+UDP together (no ratio).
         const val PER_DEVICE_MIN = 350
         const val PER_DEVICE_MAX = 400
         const val PER_DEVICE_START = 375
         const val PER_DEVICE_STEP = 5
         const val QUOTA_SAMPLE_INTERVAL_MS = 30_000L
 
-        // beta1.0.51: PROTECT (资源占满) sustain windows — sessions ≥95% of
-        // the shared budget for 15s to enter, <95% for 5min to leave (user
-        // contract: 低于百分之九十五 5min 退出).
         const val PROTECT_ENTER_SUSTAIN_MS = 15_000L
         const val PROTECT_EXIT_SUSTAIN_MS = 300_000L
 
@@ -344,15 +276,7 @@ class ProxyServer internal constructor(
         const val CONGESTION_QUOTA_PER_DEVICE = 300
         const val PRESSURE_MIN_QUOTA_PER_DEVICE = 200
 
-        // beta1.0.51: ONE shared session budget per profile — TCP and UDP
-        // draw from the same totals (user contract: TCP 和 UDP 不设比例):
-        //  - STANDARD: 800 sessions, 350-400 per device (PER_DEVICE_*), UDP
-        //    idle 300s.
-        //  - TURBO: 1400 sessions — the multi-device capacity tier; UDP idle
-        //    relaxed to 600s.
-        // COMPAT is gone: the relaxed UDP source-endpoint tracking that used
-        // to be its micro-kernel is now ALWAYS ON (see UdpAssociation), and
-        // compatMode remains a no-op switch kept for API compatibility.
+        // Multi-target UDP associations are always enabled.
         internal enum class SessionProfile(
             val maxThreads: Int,
             val maxTcpSessions: Int,
@@ -368,7 +292,6 @@ class ProxyServer internal constructor(
             TURBO(1536, 1400, 375, 1400, 400, 256, 600_000L, 90_000L, 21_600_000L)
         }
 
-        // v1.5.43: SOCKS5 credentials (RFC 1929) defaults. System-initial and fixed,
         // never randomized — both ends (APK/EXE) hardcode the same values, interoperable out of the box;
         // users may manually change them in settings to 8-13 alphanumeric characters (manual only, no refresh entry).
         const val DEFAULT_SOCKS_USER = "linkhelm01"
@@ -410,13 +333,6 @@ class ProxyServer internal constructor(
     }
 
     /**
-     * beta1.0.3: the profile actually in force. Compatibility is a
-     * micro-kernel now and does NOT select a capacity profile.
-     */
-    internal fun activeProfile(): SessionProfile =
-        if (config.maxThreads >= TURBO_MAX_THREADS) SessionProfile.TURBO else SessionProfile.STANDARD
-
-    /**
      * beta1.0.51: live turbo-mode resize — swap the whole TURBO profile on
      * the RUNNING pool. 1400 shared sessions target MULTI-device total
      * capacity; it is not a single-device accelerator. The per-device
@@ -429,17 +345,8 @@ class ProxyServer internal constructor(
         applySessionProfile(if (enabled) SessionProfile.TURBO else SessionProfile.STANDARD)
     }
 
-    // beta1.0.51: the compatibility switch is now a NO-OP kept for API
     // compatibility. beta1.0.3 turned it into a micro-kernel that only gated
-    // relaxed UDP source-endpoint tracking — but nobody ever called
-    // applyCompatMode, so third-party clients that rotate source ports
-    // (Karing/Streisand pools, power-saving socket rebuilds) had their
-    // packets dropped and their replies misrouted ("UDP check OK, game gets
     // nothing"). As of beta1.0.51 that tracking is ALWAYS ON (see
-    // UdpAssociation.relayPacket / acceptClientEndpoint), so toggling this
-    // flag no longer changes any behaviour — the always-on minimum
-    // compatibility (correct UDP BND.ADDR replies + lenient reserved bits +
-    // per-target precise reply routing) covers every client.
     @Volatile internal var compatMode: Boolean = false
         private set
 
@@ -470,10 +377,6 @@ class ProxyServer internal constructor(
         return true
     }
 
-    // v1.4.9: hot-path metrics logging is throttled — per-connection
-    // logMetrics() built a full snapshot (Map copy + executor stats) on every
-    // accept/close, which under short-connection bursts showed up as GC/sched
-    // pressure exactly when the accept loop needed to be fastest.
     private val lastMetricsLogAt = AtomicLong(0L)
 
     private fun isLoopbackIp(ip: String): Boolean =
@@ -494,7 +397,6 @@ class ProxyServer internal constructor(
     @Volatile internal var clientPool: ThreadPoolExecutor? = null
         private set
 
-    // v1.5.2 (LinkHelm dual-lane): standby listening socket. Degradable —
     // its accept loop closes ONLY itself on failure; the primary service and
     // the shared executor keep running (single-quota contract preserved).
     @Volatile private var secondaryServerSocket: ServerSocket? = null
@@ -534,9 +436,7 @@ class ProxyServer internal constructor(
         serverThread = thread(name = "ProxyServer-Main", isDaemon = true) {
             runAcceptLoop(executor)
         }
-        // v1.5.2 (LinkHelm dual-lane): optional standby listener. Failure to
         // bind or accept here degrades to single-port mode; it NEVER tears
-        // down the primary loop or the shared executor.
         if (config.secondaryPort >= 0) {
             thread(name = "ProxyServer-Standby", isDaemon = true) {
                 runSecondaryAcceptLoop(executor)
@@ -545,10 +445,6 @@ class ProxyServer internal constructor(
         cleanupThread = thread(name = "Proxy-UDP-Cleanup", isDaemon = true) {
             runUdpCleanup()
         }
-        // beta1.0.51: 30s quota sampler — slowly steps the SHARED per-device
-        // quota (±5, bounded 350-400) from measured TOTAL session utilization
-        // (TCP + UDP). Runs in BOTH modes now (user contract: 单设备 350-400
-        // 浮动 applies to 普通模式 too). Deliberately NOT random jitter:
         // devices never see flapping ceilings.
         quotaSamplerThread = thread(name = "Proxy-Quota-Sampler", isDaemon = true) {
             while (running.get()) {
@@ -603,16 +499,6 @@ class ProxyServer internal constructor(
     internal fun awaitStarted(timeoutMs: Long = 5_000L): Boolean =
         startLatch.await(timeoutMs, TimeUnit.MILLISECONDS) && startFailure == null && listeningPort >= 0
 
-    internal fun awaitStopped(timeoutMs: Long = 5_000L): Boolean {
-        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
-        serverThread?.join(remainingMillis(deadline))
-        cleanupThread?.join(remainingMillis(deadline))
-        quotaSamplerThread?.join(remainingMillis(deadline))
-        val executor = clientPool
-        if (executor != null) executor.awaitTermination(remainingMillis(deadline), TimeUnit.MILLISECONDS)
-        return serverThread?.isAlive != true && cleanupThread?.isAlive != true &&
-            quotaSamplerThread?.isAlive != true && executor?.isTerminated != false
-    }
 
     internal fun localPort(): Int = listeningPort
 
@@ -651,8 +537,6 @@ class ProxyServer internal constructor(
         return closed
     }
 
-    /** v1.4.4: lift a kick; the device may connect again immediately. */
-    fun unblockClient(ip: String): Boolean = blockedClients.remove(ip)
 
     /** v1.4.4: LIVE read-only view for the HTTP proxy module to enforce the same blocklist. */
     fun blockedClientsView(): Set<String> = java.util.Collections.unmodifiableSet(blockedClients)
@@ -661,11 +545,9 @@ class ProxyServer internal constructor(
         val executor = clientPool
         return Metrics(
             activeConnections = activeConnections.get(),
-            totalConnections = totalConnections.get(),
             rejectedConnections = rejectedConnections.get(),
             activeTcpSessions = activeTcpSessions.size,
             activeUdpAssociations = udpAssociations.size,
-            activeSessions = activeSessions.get(),
             activeByClient = activeByClient.mapValues { it.value.get() },
             executorActiveThreads = executor?.activeCount ?: 0,
             executorPoolSize = executor?.poolSize ?: 0
@@ -705,7 +587,6 @@ class ProxyServer internal constructor(
                         tryClose(client)
                         throw error
                     }
-                    totalConnections.incrementAndGet()
                     dispatchClient(executor, client)
                 } catch (error: SocketException) {
                     if (running.get()) log(ProxyLogLevel.ERROR, "Accept failed", error)
@@ -779,7 +660,6 @@ class ProxyServer internal constructor(
                 log(ProxyLogLevel.WARN, "Secondary channel socket configuration failed; connection closed", error)
                 continue
             }
-            totalConnections.incrementAndGet()
             dispatchClient(executor, client, laneTag = "B")
         }
         tryClose(socket)
@@ -818,10 +698,7 @@ class ProxyServer internal constructor(
         val rejectReason = reserveConnection(clientIp)
         if (rejectReason != null) {
             if (config.quotaWaitMs > 0) {
-                // v1.5.32: absorb short bursts by waiting on a worker thread
-                // for a slot instead of refusing — a saturated pool still
-                // refuses immediately via RejectedExecutionException, and
-                // the accept loop is never blocked.
+                // Wait for quota off-thread so the accept loop never blocks.
                 try {
                     executor.execute {
                         val waited = awaitQuotaSlot(clientIp, config.quotaWaitMs)
@@ -862,12 +739,33 @@ class ProxyServer internal constructor(
      * reserveConnection rolls its global counter back on every failure, so
      * retrying never leaks counts.
      */
+    /**
+     * v0.5.9: map a connect failure to the closest RFC 1928 reply code.
+     * "All failures are refusals" misreported timeouts and DNS misses.
+     */
+    private fun mapConnectErrorToReply(error: Exception): Int = when (error) {
+        is java.net.NoRouteToHostException -> Socks5Parser.REPLY_NETWORK_UNREACHABLE
+        is java.net.ConnectException -> Socks5Parser.REPLY_CONNECTION_REFUSED
+        is java.net.SocketTimeoutException -> Socks5Parser.REPLY_TTL_EXPIRED
+        is java.net.UnknownHostException -> Socks5Parser.REPLY_HOST_UNREACHABLE
+        else -> Socks5Parser.REPLY_GENERAL_FAILURE
+    }
+
+    /** A failed *target* is normal traffic; a broken proxy service is not. */
+    private fun isOrdinaryTargetFailure(error: Exception): Boolean = when (error) {
+        is java.net.NoRouteToHostException,
+        is java.net.ConnectException,
+        is java.net.SocketTimeoutException,
+        is java.net.UnknownHostException -> true
+        else -> false
+    }
+
     private fun awaitQuotaSlot(clientIp: String, waitMs: Long): String? {
-        val deadline = System.currentTimeMillis() + waitMs
+        val deadline = elapsedRealtimeMs() + waitMs
         while (true) {
             val reason = reserveConnection(clientIp)
             if (reason == null) return null
-            if (System.currentTimeMillis() >= deadline) return reason
+            if (elapsedRealtimeMs() >= deadline) return reason
             try {
                 Thread.sleep(100)
             } catch (_: InterruptedException) {
@@ -929,11 +827,6 @@ class ProxyServer internal constructor(
     /** v1.4.9: returns the rejection reason, or null when the connection is admitted. */
     private fun reserveConnection(clientIp: String): String? {
         while (true) {
-            // v1.5.45: the global ceiling is the SESSION cap, not the thread
-            // count. Threads are sized above the cap; admitting past the cap
-            // is what made active connections explode.
-            // beta1.0.51: the cap applies to the SHARED budget — TCP sessions
-            // and UDP associations hold ticks in the same counter.
             val current = activeSessions.get()
             if (current >= config.maxTcpSessions) {
                 rejectedGlobalLimit.incrementAndGet()
@@ -943,11 +836,8 @@ class ProxyServer internal constructor(
         }
         activeConnections.incrementAndGet()
 
-        // beta1.0.3: extreme-pressure (PROTECT) detector with SUSTAIN windows —
         // enters only after sessions hold ≥95% of the shared budget for 15s
         // (filters short CPU spikes), leaves only after <95% holds for 5min
-        // (user contract: 低于 95% 持续 5min 退出). The hysteresis band keeps
-        // the mode from flapping near the edge.
         val poolLevel = activeSessions.get()
         val now = elapsedRealtimeMs()
         if (poolLevel * 100 >= config.maxTcpSessions * 95) {
@@ -987,11 +877,6 @@ class ProxyServer internal constructor(
             // A brand-new IP is not in activeByClient yet — count it; the
             // loopback self-test never inflates the device count.
             val deviceCount = quotaDeviceCount(clientIp, existing == null)
-            // beta1.0.51: the per-device budget is SHARED — this device's TCP
-            // sessions and UDP associations count together against one quota
-            // (user contract: TCP 和 UDP 不设比例). The cross-map read is a
-            // snapshot; a simultaneous TCP+UDP burst for the same IP may
-            // over-admit by a session or two — the hard global cap still binds.
             val udpCount = activeUdpByClient[clientIp]?.get() ?: 0
             if (counter.get() + udpCount < perClientQuotaFor(deviceCount)) {
                 counter.incrementAndGet()
@@ -1035,8 +920,6 @@ class ProxyServer internal constructor(
      * silent hang — third-party clients retry blindly on timeouts.
      */
     private fun reserveUdp(clientIp: String): String? {
-        // beta1.0.51: UDP associations draw from the SAME shared session
-        // budget as TCP (user contract: TCP 和 UDP 不设比例) — the per-type
         // counters remain for metrics/reporting only.
         while (true) {
             val current = activeSessions.get()
@@ -1074,11 +957,7 @@ class ProxyServer internal constructor(
 
     private fun rejectClient(client: Socket, clientIp: String, reason: String, error: Throwable? = null) {
         rejectedConnections.incrementAndGet()
-        // v1.5.3: answer with the standard SOCKS5 refusal (\x05\xff, NO
-        // ACCEPTABLE METHODS) before closing. A bare close looked like a
         // forced RST to tun2socks ("connection was forcibly closed by the
-        // remote host") and left it retrying blindly; a protocol-level
-        // refusal fails fast and cleanly. Best-effort: the peer may already
         // be gone — never let this throw.
         try {
             client.getOutputStream().write(byteArrayOf(0x05, (0xFF).toByte()))
@@ -1086,13 +965,15 @@ class ProxyServer internal constructor(
         } catch (_: Exception) {
         }
         tryClose(client)
-        val snapshot = metrics()
+        // Read only the three values the log needs. A full metrics() copy of
+        // the whole activeByClient map per rejected handshake is pure
+        // allocation churn under a reject storm.
         log(
             ProxyLogLevel.WARN,
             "Rejected client $clientIp: $reason " +
-                "(sessions=${snapshot.activeSessions}/${config.maxTcpSessions} shared TCP+UDP, " +
-                "client=${snapshot.activeByClient[clientIp] ?: 0}/${config.maxTcpSessionsPerClient}, " +
-                "executor=${snapshot.executorActiveThreads}/${config.maxThreads})",
+                "(sessions=${activeSessions.get()}/${config.maxTcpSessions} shared TCP+UDP, " +
+                "client=${activeByClient[clientIp]?.get() ?: 0}/${config.maxTcpSessionsPerClient}, " +
+                "executor=${clientPool?.activeCount ?: 0}/${config.maxThreads})",
             error
         )
     }
@@ -1103,9 +984,7 @@ class ProxyServer internal constructor(
             val input = client.getInputStream()
             val output = client.getOutputStream()
             val greeting = Socks5Parser.readGreeting(input)
-            // v1.5.43: host enforces SOCKS5 credential authentication (RFC 1929). The client greeting
             // must offer the 0x02 method; offering nothing is rejected (no no-auth fallback — an open
-            // unauthenticated port used to be a backdoor for third-party clients).
             if (!greeting.supportsUserPass) {
                 output.write(Socks5Parser.buildMethodSelection(Socks5Parser.METHOD_NOT_ACCEPTABLE))
                 output.flush()
@@ -1182,21 +1061,28 @@ class ProxyServer internal constructor(
         activeTargetSockets.add(target)
         try {
             if (!running.get()) throw SocketException("Proxy server is stopping")
+            val connectStart = elapsedRealtimeMs()
             target.connect(InetSocketAddress(request.targetHost, request.targetPort), config.connectTimeoutMs)
+            val connectMs = elapsedRealtimeMs() - connectStart
             session = TcpSession(clientId, client, target)
             activeTcpSessions.add(session)
 
             sendReply(output, Socks5Parser.REPLY_SUCCEEDED)
-            log(ProxyLogLevel.DEBUG, "[$clientId] TCP connected to ${request.targetHost}:${request.targetPort}")
+            log(ProxyLogLevel.DEBUG, "[$clientId] TCP connected to ${request.targetHost}:${request.targetPort} in ${connectMs}ms")
             session.run(input, output)
         } catch (error: Exception) {
             if (session == null) {
-                sendReply(output, Socks5Parser.REPLY_CONNECTION_REFUSED)
+                sendReply(output, mapConnectErrorToReply(error))
             }
             if (running.get()) {
+                // One unreachable destination is not a proxy outage. Keep
+                // target-side failures at diagnostic level; only unexpected
+                // errors stay at ERROR (protocol/service faults).
+                val level = if (isOrdinaryTargetFailure(error))
+                    ProxyLogLevel.DEBUG else ProxyLogLevel.ERROR
                 log(
-                    ProxyLogLevel.ERROR,
-                    "[$clientId] TCP connection to ${request.targetHost}:${request.targetPort} failed",
+                    level,
+                    "[$clientId] TCP connection to ${request.targetHost}:${request.targetPort} failed (${error.javaClass.simpleName})",
                     error
                 )
             }
@@ -1214,9 +1100,6 @@ class ProxyServer internal constructor(
         clientId: String
     ) {
         var association: UdpAssociation? = null
-        // v1.5.45 (beta1.0.1): UDP admission budget — fail fast with a
-        // protocol-level refusal instead of creating yet another relay socket
-        // + receive thread + per-target response threads.
         val udpReject = reserveUdp(clientIp)
         if (udpReject != null) {
             rejectedConnections.incrementAndGet()
@@ -1225,26 +1108,8 @@ class ProxyServer internal constructor(
             return
         }
         try {
-            // v1.5.42 (critical bug fix): the relay socket binds to the local address of the
-            // control connection, and BND.ADDR replies with the same address. v1.5.41 used
-            // "first site-local IPv4 from enumerating all interfaces" — on a phone that picks the
-            // cellular rmnet 10.x address: the PC cannot reach it for return UDP (all in-tunnel DNS
-            // fails), and the local probe UDP source address no longer equals clientIp so packets are dropped.
-            // The control connection localAddress is naturally the "local address reachable by the client"
-            // (P2P client -> 192.168.49.1; local self-check -> 127.0.0.1), correct per client.
-            //
-            // beta1.0.52 (ROOT CAUSE of "UDP dead through the tunnel on Windows"):
-            // `DatagramSocket()` ALREADY BINDS to the wildcard in its constructor —
             // calling bind() afterwards always threw "Already bound", the runCatching
-            // fell back to DatagramSocket(0) and BND.ADDR was replied as 0.0.0.0.
-            // hev-socks5-tunnel then connect()s its UDP socket to 0.0.0.0 — fine on
-            // Linux, but Windows refuses it with WSAEADDRNOTAVAIL (10049), so EVERY
-            // tunneled UDP session (all DNS!) died while the direct relay probe
-            // still answered. Construct the socket UNBOUND (null), bind to the
             // control-local address, and — belt and braces — always advertise the
-            // control-local address as BND.ADDR (a wildcard-bound relay socket still
-            // receives datagrams addressed to it, so the advertised address is safe
-            // even if the specific bind failed).
             val controlLocal = runCatching { client.localAddress }.getOrNull()
             val relaySocket = if (controlLocal is java.net.Inet4Address &&
                 !controlLocal.isAnyLocalAddress
@@ -1309,9 +1174,6 @@ class ProxyServer internal constructor(
         private val target: Socket
     ) {
         private val closed = AtomicBoolean(false)
-        // v1.4.8 (R3 timing fix): idle accounting uses the monotonic clock
-        // (SystemClock.elapsedRealtime) — a wall-clock jump (NTP sync, manual
-        // time change, timezone fix) used to instantly age out or freeze every
         // idle timer at once. UI-facing timestamps keep wall-clock on purpose.
         private val lastActivity = AtomicLong(elapsedRealtimeMs())
 
@@ -1410,15 +1272,7 @@ class ProxyServer internal constructor(
         private val clientEndpoint = AtomicReference<InetSocketAddress?>(null)
         private val targetSockets = ConcurrentHashMap<String, DatagramSocket>()
         // beta1.0.51: ALWAYS remember the source endpoint per target session
-        // (concurrency-friendly; NO compatMode gate). sing-box/Xray open
-        // several source ports concurrently (connection pool rotation,
-        // power-saving socket rebuilds), and even hev re-dials sockets per
-        // lwIP PCB — v1.5.41's "follow the latest packet and overwrite the
         // global endpoint" made all concurrent ports except the newest never
-        // receive responses, and the pre-1.0.51 default DROPPED foreign ports
-        // outright ("UDP check OK but the game gets nothing"). Now each target
-        // remembers its own last packet source and replies precisely;
-        // clientEndpoint remains the fallback for a target's first reply.
         private val targetEndpoints = ConcurrentHashMap<String, InetSocketAddress>()
         @Volatile var lastActivity = elapsedRealtimeMs()
             private set
@@ -1467,10 +1321,6 @@ class ProxyServer internal constructor(
             val targetAddress = InetAddress.getByName(target.targetHost)
             val key = "${targetAddress.hostAddress}:${target.targetPort}"
             // beta1.0.51: ALWAYS record the target's source endpoint (replies
-            // go precisely to the initiator). Was gated on compatMode, which
-            // nobody ever enabled — rotated source ports were dropped and
-            // replies misrouted. Single-port clients (hev) are unaffected:
-            // the same endpoint is simply re-recorded on every packet.
             targetEndpoints[key] = fromEndpoint
             sendToTarget(key, payload, targetAddress, target.targetPort)
             lastActivity = elapsedRealtimeMs()
@@ -1505,10 +1355,6 @@ class ProxyServer internal constructor(
             if (clientEndpoint.get() == incoming) return true
 
             // beta1.0.51: other source ports of the SAME client IP are ALWAYS
-            // accepted (concurrency-friendly). The pre-1.0.51 default dropped
-            // them, which broke every client that rotates source ports under
-            // one association. The IP check above (plus the allow-list) is the
-            // security boundary; replies are routed precisely per target
             // session by targetEndpoints — never a global endpoint overwrite.
             return true
 
@@ -1534,12 +1380,8 @@ class ProxyServer internal constructor(
         private fun startResponseListener(key: String, socket: DatagramSocket) {
             thread(name = "Proxy-UDP-Response-$associationId-${pipeSequence.incrementAndGet()}", isDaemon = true) {
                 val buffer = ByteArray(65_535)
-                // v1.4.81 bugfix: a single soTimeout used to KILL this listener
-                // ("catch SocketTimeoutException → fall out"). One 30s lull and
-                // the response path for that target was gone forever — a late
                 // DNS/game reply was silently dropped. Now a timeout just loops;
                 // only CONSECUTIVE idle windows retire the socket, and any real
-                // packet resets the count.
                 var idleWindows = 0
                 try {
                     while (running.get() && open.get()) {
@@ -1552,9 +1394,7 @@ class ProxyServer internal constructor(
                             continue
                         }
                         idleWindows = 0
-                        // beta1.0.51: replies go to the source endpoint that last sent a packet for
-                        // this target session (always-on multi-port concurrency); falls back to the
-                        // association's first endpoint when this target has not been recorded yet.
+                        // Prefer the recorded target endpoint; fall back to the client endpoint.
                         val endpoint = targetEndpoints[key] ?: clientEndpoint.get() ?: continue
                         val header = Socks5Parser.buildUdpHeader(packet.address, packet.port)
                         val response = ByteArray(header.size + packet.length)
@@ -1618,8 +1458,6 @@ class ProxyServer internal constructor(
     }
 
     private fun logMetrics(prefix: String) {
-        // v1.4.9: throttled to at most one snapshot-log per 15s. Per-connection
-        // full snapshots (Map copy + executor stats) were pure hot-path overhead
         // under short-connection bursts; counters below stay lock-free.
         val now = elapsedRealtimeMs()
         val last = lastMetricsLogAt.get()
@@ -1641,20 +1479,11 @@ class ProxyServer internal constructor(
         logger.log(level, message, error)
     }
 
-    private fun tryClose(socket: Socket?) {
+    private fun tryClose(closeable: Closeable?) {
         try {
-            socket?.close()
+            closeable?.close()
         } catch (_: Exception) {
         }
     }
 
-    private fun tryClose(socket: ServerSocket?) {
-        try {
-            socket?.close()
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun remainingMillis(deadlineNanos: Long): Long =
-        TimeUnit.NANOSECONDS.toMillis((deadlineNanos - System.nanoTime()).coerceAtLeast(0L)).coerceAtLeast(1L)
 }

@@ -37,13 +37,8 @@ FlowLog=0
 ; Higher values reduce log volume further without losing counters.
 StatsIntervalSec=30
 
-; beta0.4.1 DNS mode:
-;   0 (default) = application-level only. WinDivert captures UDP:53 and
-;                 relays it over SOCKS5 TCP DNS; NO system/adapter DNS is
-;                 changed and nothing needs restoring on exit.
-;   1 (legacy)  = in-process 127.0.0.1:53 stub + netsh set dns on the phone
-;                 adapter (beta0.4.0 behaviour; pollutes system DNS).
-SystemDnsProxy=0
+; DNS is application-level (WinDivert UDP:53 -> SOCKS5 TCP DNS).
+; The system/adapter DNS is never changed; nothing needs restoring.
 
 ; beta0.4.9 routing (relay_mode). The native/B route has NO Internet on the
 ; phone's Wi-Fi Direct link (P2P group does not NAT forwarded packets), so

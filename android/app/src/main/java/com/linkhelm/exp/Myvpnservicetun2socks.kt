@@ -30,9 +30,6 @@ class MyVpnServiceTun2Socks : VpnService() {
     companion object {
         const val ACTION_STOP = "com.linkhelm.exp.STOP"
         var isServiceRunning = false // ADD THIS
-        // v1.4.6: sustained keepalive misses before the UI notes link degradation.
-        // v1.4.7: 3 strikes × ~10s ≈ 30s of sustained loss before the
-        // "link flapping" notification (was 6 x 3s = 18s at the old cadence).
         private const val LINK_KEEPALIVE_FAST_STRIKES = 3
     }
 
@@ -112,18 +109,6 @@ class MyVpnServiceTun2Socks : VpnService() {
         return START_STICKY
     }
 
-    private fun resetConnections() {
-        try {
-            TProxyService.TProxyStopService()
-            Thread.sleep(500)
-            vpnInterface?.close()
-            vpnInterface = null
-            DebugUtils.log("✓ Connections reset")
-        } catch (e: Exception) {
-            DebugUtils.error("Error resetting connections", e)
-        }
-    }
-
     private fun shutdownService() {
         isRunning = false
 
@@ -156,17 +141,9 @@ class MyVpnServiceTun2Socks : VpnService() {
                 .addRoute("0.0.0.0", 0) // Route EVERYTHING
                 // .addRoute("::", 0) // Uncomment if you want to block IPv6 leaks
                 .addDisallowedApplication(packageName)
-                // v1.4.6: in-country fast resolvers — 8.8.8.8/1.1.1.1 relayed
-                // over the phone's cellular link made every lookup slow and
-                // lossy, amplifying the "sometimes fast, sometimes slow" feel.
-                // 1.1.1: 119 FIRST — identical order to UDP_SELF_TEST_DNS_POOL
-                // (HostService), the Windows TUN statics and the Windows UDP
-                // probe pool. The old order (223 first) made the phone resolve
-                // via its SECOND resolver while the PC probed its FIRST —
-                // the "DNS inconsistency between the two ends" the 788-note
-                // warned about, resurfacing through the VPN builder.
-                .addDnsServer("119.29.29.29")
-                .addDnsServer("223.5.5.5")
+                // VPN DNS from the shared constants (different role from the
+                // probe pool; running order preserved)
+                .apply { UpstreamNetworkManager.VPN_DNS_SERVERS.forEach { addDnsServer(it) } }
                 .setSession("linkhelm-exp")
                 .setBlocking(true) // Crucial for gaming stability
 
@@ -192,8 +169,6 @@ class MyVpnServiceTun2Socks : VpnService() {
                 runLwip(fd)
             }
 
-            // v1.4.6: link warmer — a minimal SOCKS5 greeting keeps the Wi-Fi
-            // Direct link out of power-save, so the engine's on-demand dials no
             // longer hit a dozing radio (root cause of the i/o-timeout storms).
             thread(name = "link-keepalive", isDaemon = true) {
                 val jitter = java.security.SecureRandom()
@@ -201,10 +176,6 @@ class MyVpnServiceTun2Socks : VpnService() {
                 var failures = 0
                 var degraded = false
                 while (isRunning) {
-                    // beta1.0.5: ONE negotiated handshake per tick (replaces the
-                    // inline greeting that opened a parallel connection and fought
-                    // the host's UDP probe for the radio). Auth-aware so a wrong
-                    // credential is not mistaken for a live link.
                     val alive = UpstreamNetworkManager.singleHandshake(
                         proxyIp, proxyPort, proxyUser, proxyPass, timeoutMs = 2000
                     )
@@ -240,10 +211,6 @@ class MyVpnServiceTun2Socks : VpnService() {
 
     private fun runLwip(fd: Int) {
         try {
-            // beta1.0.5: lwIP engine (hev-socks5-tunnel) replaces tun2socks.
-            // Hev exposes hev_socks5_tunnel_main(config_path, tun_fd) — the JNI
-            // wrapper hev.htproxy.TProxyService hands it the VpnService fd, and
-            // lwIP internally runs TCP/UDP/DNS through its PCB stack.
             val q = { s: String -> "'" + s.replace("'", "''") + "'" }
             val cfg = buildString {
                 appendLine("tunnel:")
@@ -256,11 +223,7 @@ class MyVpnServiceTun2Socks : VpnService() {
                 appendLine("  address: ${q(proxyIp)}")
                 appendLine("  port: $proxyPort")
                 appendLine("  udp: 'udp'")
-                // beta1.0.52: pin the UDP relay endpoint to the host address —
-                // some hosts reply UDP ASSOCIATE with BND.ADDR=0.0.0.0 (legal per
-                // RFC) and connect()ing to 0.0.0.0 fails on Windows-style strict
                 // stacks; udp-address overrides only the host part of the relay
-                // endpoint and keeps the relay port from the reply.
                 appendLine("  udp-address: ${q(proxyIp)}")
                 if (proxyUser.isNotBlank()) appendLine("  username: ${q(proxyUser)}")
                 if (proxyPass.isNotBlank()) appendLine("  password: ${q(proxyPass)}")
@@ -306,6 +269,14 @@ class MyVpnServiceTun2Socks : VpnService() {
         }
     }
 
+    // One builder for both the foreground entry and the in-place update.
+    private fun vpnNotification(text: String) = NotificationCompat.Builder(this, "vpn_channel")
+        .setContentTitle("LinkHelm")
+        .setContentText(text)
+        .setSmallIcon(android.R.drawable.ic_dialog_info)
+        .setPriority(NotificationCompat.PRIORITY_LOW)
+        .build()
+
     private fun startForegroundNotification() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
@@ -315,14 +286,7 @@ class MyVpnServiceTun2Socks : VpnService() {
             )
             getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         }
-
-        val notification = NotificationCompat.Builder(this, "vpn_channel")
-            .setContentTitle("LinkHelm")
-            .setContentText("Initializing lwIP...")
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
-            .build()
-
+        val notification = vpnNotification("Initializing lwIP...")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         } else {
@@ -331,14 +295,7 @@ class MyVpnServiceTun2Socks : VpnService() {
     }
 
     private fun updateNotification(message: String) {
-        val notification = NotificationCompat.Builder(this, "vpn_channel")
-            .setContentTitle("LinkHelm")
-            .setContentText(message)
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
-            .build()
-
-        getSystemService(NotificationManager::class.java).notify(1, notification)
+        getSystemService(NotificationManager::class.java).notify(1, vpnNotification(message))
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
@@ -352,65 +309,12 @@ class MyVpnServiceTun2Socks : VpnService() {
             putExtra("PROXY_PORT", savedPort)
         }
 
-        val pendingIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            PendingIntent.getForegroundService(
-                applicationContext, 2, restartIntent,
-                PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE
-            )
-        } else {
-            PendingIntent.getService(
-                applicationContext, 2, restartIntent,
-                PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE
-            )
-        }
-
-        val alarmManager = getSystemService(Context.ALARM_SERVICE) as AlarmManager
-        val triggerTime = SystemClock.elapsedRealtime() + 1000L
-
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                if (alarmManager.canScheduleExactAlarms()) {
-                    alarmManager.setExactAndAllowWhileIdle(
-                        AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                        triggerTime,
-                        pendingIntent
-                    )
-                } else {
-                    alarmManager.setAndAllowWhileIdle(
-                        AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                        triggerTime,
-                        pendingIntent
-                    )
-                }
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                alarmManager.setExactAndAllowWhileIdle(
-                    AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                    triggerTime,
-                    pendingIntent
-                )
-            } else {
-                alarmManager.set(
-                    AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                    triggerTime,
-                    pendingIntent
-                )
-            }
-        } catch (e: SecurityException) {
-            DebugUtils.error("Exact alarm permission missing in VPN service, using inexact fallback", e)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                alarmManager.setAndAllowWhileIdle(
-                    AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                    triggerTime,
-                    pendingIntent
-                )
-            } else {
-                alarmManager.set(
-                    AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                    triggerTime,
-                    pendingIntent
-                )
-            }
-        }
+        val pendingIntent =
+            DebugUtils.restartPendingIntent(applicationContext, 2, restartIntent)
+        DebugUtils.scheduleExactOrIdle(
+            getSystemService(Context.ALARM_SERVICE) as AlarmManager,
+            SystemClock.elapsedRealtime() + 1000L, pendingIntent, "VpnTun2Socks"
+        )
 
         super.onTaskRemoved(rootIntent)
     }

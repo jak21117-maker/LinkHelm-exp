@@ -18,9 +18,7 @@
 // layer: WinDivert captures UDP:53 queries and DnsWorker relays each one over
 // SOCKS5 (TCP DNS, RFC 7766) to a public resolver, synthesising the reply so
 // it looks like it came from the originally queried server. NO adapter DNS is
-// changed (no netsh, no 127.0.0.1), so the system resolver configuration is
-// never polluted and needs no restore on Stop. The legacy loopback-proxy +
-// netsh path is retained behind exp_policy.ini SystemDnsProxy=1.
+// changed (no netsh, no 127.0.0.1), so the system resolver is never touched.
 //
 // beta0.4.1 also passes anti-cheat / protected services (ACE, Vanguard, EAC,
 // BattlEye, TenProtect, ...) straight through on the native route: their
@@ -31,6 +29,8 @@
 // Interface mirrors the old TunnelManager so the UI wiring stays minimal:
 //   Start(cfg, &err) / Stop().
 #pragma once
+
+#include "dns_shared.h"
 
 #include <atomic>
 #include <functional>

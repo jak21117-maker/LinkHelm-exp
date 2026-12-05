@@ -31,8 +31,7 @@ int main() {
           "default relay_mode == 0 (all-relay / A++)");
     Check(pol.fast_handshake == false,
           "default fast_handshake == false (pipelined handshake reverted)");
-    Check(pol.system_dns_proxy == false,
-          "default system_dns_proxy == false (system DNS untouched)");
+    // DNS is application-level only; no system-DNS switch exists.
 
     // 5) Phone-liveness watchdog defaults.
     Check(pol.phone_liveness == true,

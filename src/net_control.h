@@ -19,30 +19,19 @@ struct AdapterInfo {
     bool is_wifi = false;        // 71
 };
 
-struct HostsReport {
-    std::wstring path;
-    long long bom_count = 0;     // stray U+FEFF — 电脑管家 flags this
-    long long size = 0;
-    std::vector<std::string> active_entries;
-};
-
-// Read-only census via GetAdaptersAddresses (no process spawning).
-std::vector<AdapterInfo> AdapterCensus();
-std::wstring CensusLine(const std::vector<AdapterInfo>& adapters);
-
 // Removes drifted clones of the LinkHelm WLAN profiles ("LinkHelm 31",
 // "LinkHelm-7", ...) and returns how many were deleted. Never touches the
 // profile of a network currently in use, and does nothing at all while a
 // LinkHelm network is live — that is what broke 1.0.55.
 int SweepStaleWlanProfiles(const std::wstring& base_name);
 
-HostsReport InspectHosts();
-bool RepairHostsBom();
+// Shared non-core child executor: inheritable stdout(+stderr) pipe, bounded
+// poll-drain with termination on overrun, uniform handle cleanup, exit code.
+// Used by net_control, app_main (PS/ICS/route) and the engine (RunNetsh).
+bool RunChild(const std::wstring& cmd, bool inherit_err, DWORD timeout_ms,
+              std::string* out, DWORD* exit_code = nullptr);
 
-// Read-only: what proxy WinINET currently points at (belongs to Clash Verge).
-bool ReadSystemProxy(bool* enabled, std::wstring* server);
-
-// Local helper: run a command and capture its UTF-8 output.
+// RunCommand wrapper: success = spawned AND exit code 0 (15s deadline).
 bool RunCommand(const std::wstring& cmd, std::string* out);
 
 // ---------------------------------------------------------------------------

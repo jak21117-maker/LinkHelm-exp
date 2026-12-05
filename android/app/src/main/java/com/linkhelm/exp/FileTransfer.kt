@@ -83,8 +83,6 @@ internal object FileTransferProtocol {
  * pairing again.
  */
 internal object FileTransferPairs {
-    // beta1.0.3 hotfix: the pair store is read during UI composition, which can
-    // happen BEFORE HostService has registered the app context (fresh install /
     // cold start). Every accessor must be crash-safe and degrade to "no pairs".
     private fun prefs(): android.content.SharedPreferences? =
         runCatching {
@@ -96,17 +94,17 @@ internal object FileTransferPairs {
 
     fun isPaired(ip: String): Boolean = pairedSet().contains(ip)
 
-    fun addPaired(ip: String) {
+    // One write path for the paired set: always a FRESH set copy (never
+    // mutate the SharedPreferences instance in place).
+    private fun updatePaired(transform: (Set<String>) -> Set<String>) {
         prefs()?.edit()?.putStringSet(
-            FileTransferProtocol.PREFS_KEY_PAIRED, pairedSet() + ip
+            FileTransferProtocol.PREFS_KEY_PAIRED, transform(pairedSet())
         )?.apply()
     }
 
-    fun removePaired(ip: String) {
-        prefs()?.edit()?.putStringSet(
-            FileTransferProtocol.PREFS_KEY_PAIRED, pairedSet() - ip
-        )?.apply()
-    }
+    fun addPaired(ip: String) = updatePaired { it + ip }
+
+    fun removePaired(ip: String) = updatePaired { it - ip }
 
     /**
      * The local IP as seen on the Wi-Fi Direct link. The group owner is
@@ -138,16 +136,10 @@ object FileTransferBus {
     var state by mutableStateOf(FileTransferState())
         internal set
 
-    fun reset() {
-        state = FileTransferState()
-    }
 }
 
 // beta1.0.61: a PARTIAL wake lock held for the duration of a transfer. The
-// phone suspending the socket when the screen turns off (Doze / app standby)
 // was the main cause of the reported "偶尔也会断开" mid-transfer. The lock
-// keeps the CPU alive; it does NOT keep the screen on and touches no
-// WLAN/Wi-Fi/adapter state.
 private val transferWakeLock: PowerManager.WakeLock by lazy {
     val pm = appContext().getSystemService(Context.POWER_SERVICE) as PowerManager
     pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LinkHelm:FileTransfer")
@@ -208,9 +200,7 @@ private fun readLine(input: BufferedInputStream): String? {
 /** v1.5.45: strip anything that could escape the save directory. */
 internal fun sanitizeTransferName(raw: String): String {
     // beta1.0.61: keep CJK names intact. The old 0x20..0x7E filter ate every
-    // Chinese character ("微信图片_2024.jpg" -> ".jpg", a fully Chinese name
     // -> "file.bin"). Only path separators, control characters and the
-    // Windows-invalid set are removed now.
     val base = raw.substringAfterLast('/').substringAfterLast('\\').trim()
     val cleaned = base.filter { it.code >= 0x20 && it !in "\\/:*?\"<>|" }
     return cleaned.ifEmpty { "file" }.take(200).trimEnd('.', ' ')
@@ -253,23 +243,22 @@ internal fun sniffExtension(head: ByteArray): String = when {
     else -> ""
 }
 
-/** Read the first bytes of a content URI for format detection ("" on failure). */
-internal fun sniffExtension(resolver: ContentResolver, uri: Uri): String = try {
-    resolver.openInputStream(uri)?.use { stream ->
-        val buf = ByteArray(32)
-        val read = stream.read(buf)
-        if (read > 0) sniffExtension(buf.copyOf(read)) else ""
-    } ?: ""
+// Shared 32-byte read-head probe: bytes -> extension, "" on failure/EOF.
+private inline fun headExtension(read: (ByteArray) -> Int): String = try {
+    val buf = ByteArray(32)
+    val n = read(buf)
+    if (n > 0) sniffExtension(buf.copyOf(n)) else ""
 } catch (_: Exception) { "" }
 
-/** Read the first bytes of a file for format detection ("" on failure). */
-internal fun sniffExtension(file: File): String = try {
-    file.inputStream().use { stream ->
-        val buf = ByteArray(32)
-        val read = stream.read(buf)
-        if (read > 0) sniffExtension(buf.copyOf(read)) else ""
+/** Read the first bytes of a content URI for format detection ("" on failure). */
+internal fun sniffExtension(resolver: ContentResolver, uri: Uri): String =
+    headExtension { buf ->
+        resolver.openInputStream(uri)?.use { it.read(buf) } ?: -1
     }
-} catch (_: Exception) { "" }
+
+/** Read the first bytes of a file for format detection ("" on failure). */
+internal fun sniffExtension(file: File): String =
+    headExtension { buf -> file.inputStream().use { it.read(buf) } }
 
 /**
  * Give a name without a usable extension its REAL format (magic bytes).
@@ -393,9 +382,6 @@ internal class FileTransferServer(
 
             val first = readLine(input) ?: ""
 
-            // beta1.0.3: PAIR handshake — records the requester's IP in the
-            // paired set (mutual pairing is completed on the requester's side
-            // when it sees the PAIRED reply). Reuses the SOCKS5 credentials.
             if (first == "PAIR $user $pass") {
                 FileTransferPairs.addPaired(remote)
                 writeLine(output, "PAIRED")
@@ -446,10 +432,6 @@ internal class FileTransferServer(
             acquireTransferWakeLock()
 
             // Stage in app cache first: a verified file is only published to the
-            // user-chosen SAF directory after the SHA-256 check passes.
-            // beta1.0.58: RESUMABLE — the .part plus a .meta sidecar survive a
-            // dropped connection (peer exit included); the next attempt of the
-            // SAME file continues at the staged offset. stop() wipes them.
             tempFile = File(appContext().cacheDir, "$name.part")
             metaFile = File(tempFile!!.path + ".meta")
             val sidecar = metaFile!!
@@ -537,8 +519,6 @@ internal class FileTransferServer(
                 return
             }
 
-            // beta1.0.61: the sender may have sent a name without a real
-            // extension (or with a generic .bin) — publish under the format
             // the bytes actually say, so a photo never lands as .bin.
             val realName = withRealExtension(name, sniffExtension(tempFile!!))
             val published = publishToSaveDir(tempFile!!, realName)
@@ -658,20 +638,6 @@ internal object FileTransferClient {
         }
     }
 
-    fun unpair(targetIp: String, user: String, pass: String) {
-        val (host, port) = FileTransferProtocol.parsePeerAddress(targetIp)
-        runCatching {
-            Socket().use { client ->
-                client.connect(InetSocketAddress(host, port), 5_000)
-                client.soTimeout = 5_000
-                val output = BufferedOutputStream(client.getOutputStream())
-                val input = BufferedInputStream(client.getInputStream())
-                writeLine(output, "UNPAIR $user $pass")
-                readLine(input)
-            }
-        }
-        FileTransferPairs.removePaired(host)
-    }
 
     fun send(targetIp: String, user: String, pass: String, resolver: ContentResolver, fileUri: Uri) {
         cancelled.set(false)
@@ -711,9 +677,6 @@ internal object FileTransferClient {
                     }
                 } catch (e: java.net.ConnectException) {
                     // beta1.0.59: ECONNREFUSED almost always means the PC
-                    // side has no listener armed (dialog closed, or the
-                    // Wi-Fi Direct lease changed) — say so instead of the
-                    // raw socket error.
                     throw IOException(
                         "无法连接 $host:$port（连接被拒绝）——请确认电脑端已打开「文件传输」" +
                             "窗口，且地址填写的是电脑当前显示的「本机地址」"
@@ -739,9 +702,6 @@ internal object FileTransferClient {
                 val nameB64 = Base64.encodeToString(name.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
                 writeLine(output, "OFFER $nameB64 $size $sha")
                 val reply = readLine(input)
-                // beta1.0.58: the receiver may answer RESUME <offset> when it
-                // already holds a partial copy of this exact file (same name,
-                // size and sha256). The receiver's offset is the single source
                 // of truth, so the two sides can never fall out of step.
                 var resumeFrom = 0L
                 if (reply == "ACCEPT") {

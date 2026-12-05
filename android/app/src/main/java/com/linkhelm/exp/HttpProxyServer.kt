@@ -15,7 +15,6 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 
 /**
@@ -54,7 +53,6 @@ class HttpProxyServer(
     private var acceptThread: Thread? = null
     private var executor: ExecutorService? = null
     private val startLatch = CountDownLatch(1)
-    private val activeConnections = AtomicLong(0)
 
     /** Non-null after a successful start; the OS-assigned port (== [port] unless 0). */
     @Volatile
@@ -80,7 +78,6 @@ class HttpProxyServer(
 
     fun awaitStarted(timeoutMs: Long = 5_000L): Boolean = startLatch.await(timeoutMs, TimeUnit.MILLISECONDS)
 
-    fun activeConnectionCount(): Long = activeConnections.get()
 
     private fun acceptLoop() {
         var pool: ExecutorService? = null
@@ -113,14 +110,11 @@ class HttpProxyServer(
                     continue
                 }
                 val exec = pool ?: break
-                activeConnections.incrementAndGet()
                 exec.execute {
                     try {
                         handleClient(client)
                     } catch (_: Throwable) {
                         // worker must never take down the accept loop
-                    } finally {
-                        activeConnections.decrementAndGet()
                     }
                 }
             }
@@ -207,8 +201,6 @@ class HttpProxyServer(
             headers[name.lowercase(Locale.US)] = value
             if (name.equals("content-length", ignoreCase = true)) contentLength = value.toIntOrNull() ?: 0
         }
-        // v1.4.4: read the request body INTO MEMORY and forward it upstream.
-        // v1.4.0 drained the body but still re-announced Content-Length upstream,
         // so POST/PUT hung until timeout (origin waited for bytes never sent).
         // Keeping the body also leaves the keep-alive stream in a clean state.
         var body: ByteArray? = null
@@ -253,18 +245,16 @@ class HttpProxyServer(
                 val upOut = up.getOutputStream()
                 // rewrite to origin-form and pin close semantics upstream
                 val parts = requestLine.split(" ")
-                val path = extractPath(parts[1], headers["host"])
+                val path = extractPath(parts[1])
                 upOut.write("${parts[0]} $path HTTP/1.1\r\n".toByteArray())
-                var wroteHost = false
                 headers.forEach { (name, value) ->
                     if (name in HOP_BY_HOP || name == "host") return@forEach
                     if (name == "connection" || name == "proxy-connection") return@forEach
                     if (name == "keep-alive") return@forEach
                     if (name == "content-length") return@forEach // body already drained; re-add below
                     upOut.write("$name: $value\r\n".toByteArray())
-                    if (name == "host") wroteHost = true
                 }
-                if (!wroteHost) upOut.write("Host: ${headers["host"] ?: "${target.first}:${target.second}"}\r\n".toByteArray())
+                upOut.write("Host: ${headers["host"] ?: "${target.first}:${target.second}"}\r\n".toByteArray())
                 if (contentLength > 0) upOut.write("Content-Length: $contentLength\r\n".toByteArray())
                 upOut.write("Connection: close\r\n\r\n".toByteArray())
                 // v1.4.4: actually send the captured request body
@@ -342,7 +332,7 @@ class HttpProxyServer(
         return null
     }
 
-    private fun extractPath(uri: String, hostHeader: String?): String {
+    private fun extractPath(uri: String): String {
         val schemeIdx = uri.indexOf("://")
         if (schemeIdx > 0) {
             val slash = uri.indexOf('/', schemeIdx + 3)
@@ -406,24 +396,25 @@ class HttpProxyServer(
         }
     }
 
-    private fun OutputStream.writeBadRequest(reason: String) {
+    // Shared write+flush for the fixed diagnostic responses (400 keeps its
+    // body, 502 stays empty — wording unchanged).
+    private fun OutputStream.writeRaw(text: String) {
         runCatching {
-            write(
-                ("HTTP/1.1 400 Bad Request\r\n" +
-                    "Content-Type: text/plain\r\n" +
-                    "Connection: close\r\n\r\n" +
-                    "LinkHelm HTTP proxy: $reason\r\n").toByteArray()
-            )
+            write(text.toByteArray())
             flush()
         }
     }
 
-    private fun OutputStream.writeBadGateway() {
-        runCatching {
-            write("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".toByteArray())
-            flush()
-        }
-    }
+    private fun OutputStream.writeBadRequest(reason: String) = writeRaw(
+        "HTTP/1.1 400 Bad Request\r\n" +
+            "Content-Type: text/plain\r\n" +
+            "Connection: close\r\n\r\n" +
+            "LinkHelm HTTP proxy: $reason\r\n"
+    )
+
+    private fun OutputStream.writeBadGateway() = writeRaw(
+        "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    )
 
     private fun tryClose(socket: Socket?) {
         runCatching { socket?.close() }

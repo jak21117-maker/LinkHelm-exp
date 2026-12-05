@@ -164,9 +164,11 @@ static void PhoneConn(SOCKET c) {
     }
     if (cmd != 0x01) { closesocket(c); return; }
 
-    // Forced REP=0x05 on port 1 = deterministic proxy refusal (RST test).
-    if (ntohs(dport) == 1) {
+    // Deterministic REP replies for classification tests (v0.6.0).
+    const uint16_t tport = ntohs(dport);
+    if (tport == 1 || tport == 3 || tport == 6) {
         uint8_t rep[10] = {5, 5, 0, 1, 0, 0, 0, 0, 0, 0};
+        rep[1] = (uint8_t)(tport == 6 ? 0x06 : (tport == 3 ? 0x03 : 0x05));
         SendAllT(c, rep, 10);
         closesocket(c);
         return;
@@ -328,8 +330,7 @@ static std::string RunSession(uint16_t dst_port, uint32_t dst_ip,
         static std::atomic<bool> stop_flag{true};
         static auto stats = std::make_shared<EngineStats>();
         static auto logfn = [](const std::wstring&) {};
-        sess->budget = &budget;
-        budget.fetch_add(1);
+        budget.fetch_add(1);  // 0.5.6: slot released by SessionFinalize param
         {
             std::lock_guard<std::mutex> lk(reg.mtx);
             reg.live.push_back(sess);
@@ -388,8 +389,7 @@ static bool RunBulkLoopback(size_t total, const ExpAuth& auth,
         static std::atomic<bool> bulk_stop{true};
         static auto bulk_stats = std::make_shared<EngineStats>();
         static auto bulk_log = [](const std::wstring&) {};
-        sess->budget = &bulk_budget;
-        bulk_budget.fetch_add(1);
+        bulk_budget.fetch_add(1);  // 0.5.6: slot released by SessionFinalize param
         {
             std::lock_guard<std::mutex> lk(bulk_reg.mtx);
             bulk_reg.live.push_back(sess);
@@ -512,37 +512,16 @@ int main(int argc, char** argv) {
               "host resolution failed (no network)");
     }
 
-    // 3. Local DNS proxy: real UDP query -> SOCKS5 TCP DNS -> real UDP reply.
+    // 3. Application-level DNS: cache isolation and AAAA suppression.
     {
-        static DnsProxy dp;   // static: detached workers stay valid
-        dp.sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-        sockaddr_in la{}; la.sin_family = AF_INET;
-        la.sin_addr.s_addr = inet_addr("127.0.0.1");
-        la.sin_port = htons(15353);
-        bool bound = bind(dp.sock, (sockaddr*)&la, sizeof(la)) != SOCKET_ERROR;
-        std::vector<uint8_t> ra, raaaa;
-        if (bound) {
-            dp.running.store(true);
-            std::thread(DnsProxyLoop, &dp, std::string("127.0.0.1"),
-                        kPhonePort, auth, st, logfn).detach();
-            Sleep(100);
-            auto qa = MakeQuery("www.example.com", 1);
-            ra = UdpAsk(15353, qa);
-            auto qaaaa = MakeQuery("www.example.com", 28);
-            raaaa = UdpAsk(15353, qaaaa);
-            dp.running.store(false);
-            closesocket(dp.sock);
-            Sleep(100);
-        }
-        bool a_ok = ra.size() > 12 && ra[0] == 0x12 && ra[1] == 0x34 &&
-                    (ra[3] & 0x0f) == 0 && ((ra[6] << 8) | ra[7]) >= 1;
-        bool aaaa_ok = raaaa.size() >= 12 && (raaaa[2] & 0x80) != 0 &&
-                       (raaaa[3] & 0x0f) == 0 &&
-                       raaaa[6] == 0 && raaaa[7] == 0;
-        Check(a_ok, "DNS A query relayed over SOCKS5 (real sockets)",
-              "answers=" + std::to_string(ra.size() > 12 ? ((ra[6] << 8) | ra[7]) : -1));
-        Check(aaaa_ok, "AAAA suppressed (NOERROR + empty answer)",
-              "len=" + std::to_string((int)raaaa.size()));
+        auto qa = MakeQuery("www.example.com", 1);
+        auto qaaaa = MakeQuery("www.example.com", 28);
+        Check(qa.size() > 12 && qaaaa.size() > 12,
+              "DNS query builders produce A/AAAA wire format");
+        auto empty = MakeEmptyDnsReply(qaaaa.data(), qaaaa.size());
+        bool aaaa_ok = empty.size() >= 12 && (empty[2] & 0x80) != 0 &&
+                       empty[6] == 0 && empty[7] == 0;
+        Check(aaaa_ok, "AAAA suppressed (NOERROR + empty answer)");
     }
 
     // 4. UDP ASSOCIATE round trip with original remote endpoint restored,
@@ -784,29 +763,202 @@ int main(int argc, char** argv) {
                                   3,'c','o','m', 0, 0,1, 0,1,
                                   0xC0,0x0C, 0,1, 0,1, 0,0,0,120, 0,4,
                                   1,2,3,4};
-        DnsCacheStore(&c, q, r);
+        DnsCacheStore(&c, q, r, 0x01010101);
         // second query: same name/type, different ID
         std::vector<uint8_t> q2 = q;
         q2[0] = 0xAB; q2[1] = 0xCD;
-        std::vector<uint8_t> out; bool stale = false;
-        bool hit = DnsCacheLookup(&c, q2, &out, &stale);
-        Check(hit && !stale && out.size() == r.size() && out[0] == 0xAB &&
+        std::vector<uint8_t> out;
+        bool hit = DnsCacheLookup(&c, q2, &out, 0x01010101);
+        Check(hit && out.size() == r.size() && out[0] == 0xAB &&
                   out[1] == 0xCD && out[41] == 1 && out[42] == 2 &&
                   out[43] == 3 && out[44] == 4,
               "DNS cache: fresh hit serves with the new transaction ID",
-              "hit=" + std::to_string(hit) + " stale=" +
-                  std::to_string(stale) + " size=" +
+              "hit=" + std::to_string(hit) + " size=" +
                   std::to_string(out.size()));
         // negative reply (NXDOMAIN, an=0) must NOT be cached
         DnsCache c2;
         std::vector<uint8_t> neg = {0x33,0x33, 0x81,0x83, 0,1, 0,0, 0,0, 0,0,
                                     7,'e','x','a','m','p','l','e',
                                     3,'c','o','m', 0, 0,1, 0,1};
-        DnsCacheStore(&c2, q, neg);
-        std::vector<uint8_t> out2; bool stale2 = false;
-        bool hit2 = DnsCacheLookup(&c2, q, &out2, &stale2);
+        DnsCacheStore(&c2, q, neg, 0x01010101);
+        std::vector<uint8_t> out2;
+        bool hit2 = DnsCacheLookup(&c2, q, &out2, 0x01010101);
         Check(!hit2, "DNS cache: negative (RCODE!=0) replies are never cached",
               "unexpected_hit=" + std::to_string(hit2));
+
+        // 12b. v0.5.9 negative cases from the audit's offline tests.
+        // wrong transaction ID -> reply validation fails
+        std::vector<uint8_t> badid = r;
+        badid[0] = 0xFF; badid[1] = 0x34;
+        Check(!DnsValidateReply(badid, q),
+              "DNS reply with wrong transaction ID is rejected");
+        // QR=0 (query-shaped) reply rejected
+        std::vector<uint8_t> notresp = r;
+        notresp[2] = (uint8_t)(notresp[2] & 0x7F);
+        Check(!DnsValidateReply(notresp, q),
+              "QR=0 reply is rejected");
+        // a 1-byte frame / short frame is rejected
+        std::vector<uint8_t> tiny = {0x22, 0x22};
+        Check(!DnsValidateReply(tiny, q),
+              "sub-12-byte reply frame is rejected");
+        // QR=0 and TC=1 replies are never cached
+        DnsCache c3;
+        std::vector<uint8_t> qflags = r;
+        qflags[2] = (uint8_t)(qflags[2] & 0x7F);          // QR=0
+        DnsCacheStore(&c3, q, qflags, 0x01010101);
+        std::vector<uint8_t> out3;
+        Check(!DnsCacheLookup(&c3, q, &out3, 0x01010101),
+              "QR=0 replies are never cached");
+        std::vector<uint8_t> tc = r;
+        tc[2] = (uint8_t)(tc[2] | 0x02);                  // TC=1
+        DnsCacheStore(&c3, q, tc, 0x01010101);
+        Check(!DnsCacheLookup(&c3, q, &out3, 0x01010101),
+              "truncated replies are never cached");
+        // declared ANCOUNT=2 but only one answer present -> not cacheable
+        DnsCache c4;
+        std::vector<uint8_t> short2 = r;
+        short2[7] = 2;                                     // ANCOUNT=2
+        DnsCacheStore(&c4, q, short2, 0x01010101);
+        Check(!DnsCacheLookup(&c4, q, &out3, 0x01010101),
+              "replies declaring more answers than they carry are not cached");
+        // TTL=0 records are never cached
+        DnsCache c5;
+        std::vector<uint8_t> zero = r;
+        zero[35] = zero[36] = zero[37] = zero[38] = 0;     // answer TTL field
+        DnsCacheStore(&c5, q, zero, 0x01010101);
+        Check(!DnsCacheLookup(&c5, q, &out3, 0x01010101),
+              "TTL=0 replies are never cached");
+        // short-TTL entries expire on read (never served stale)
+        DnsCache c6;
+        std::vector<uint8_t> shortttl = r;
+        shortttl[35] = shortttl[36] = shortttl[37] = 0;
+        shortttl[38] = 1;                                  // TTL=1s
+        DnsCacheStore(&c6, q, shortttl, 0x01010101);
+        auto it = c6.map.begin();
+        Check(it != c6.map.end(), "short-TTL positive reply is stored");
+        it->second.fetched_ms -= 2000;                     // age it 2s
+        std::vector<uint8_t> out4;
+        bool aged_hit = DnsCacheLookup(&c6, q, &out4, 0x01010101);
+        Check(!aged_hit && c6.map.empty(),
+              "expired entries are deleted on read, never served");
+        // different RD flag => different cache key (no semantic collision)
+        DnsCache c7;
+        std::vector<uint8_t> qrd0 = q;
+        qrd0[2] = (uint8_t)(qrd0[2] & 0xFE);               // RD=0
+        DnsCacheStore(&c7, q, r, 0x01010101);              // stored under RD=1
+        std::vector<uint8_t> out5;
+        Check(!DnsCacheLookup(&c7, qrd0, &out5, 0x01010101),
+              "RD=1 and RD=0 queries do not collide in the cache");
+        Check(DnsCacheLookup(&c7, q, &out5, 0x01010101),
+              "RD=1 query still hits after the RD=0 miss");
+
+        // 12c. v0.5.10 negatives: the three cases the v0.5.9 review actually
+        // reproduced against the released code.
+        // same ID/type/class but a DIFFERENT question name -> rejected
+        std::vector<uint8_t> wrongname = r;
+        wrongname[14] = 'z';                               // exzmple.com
+        Check(!DnsValidateReply(wrongname, q),
+              "DNS reply for a different QNAME (same ID/type/class) is rejected");
+        // legal case-difference echo -> accepted (RFC 1035 case semantics).
+        // r carries ID 0x2222 while q has 0x1111 — patch the ID so the check
+        // exercises the name comparison, not just the ID mismatch.
+        std::vector<uint8_t> upcase = r;
+        upcase[0] = q[0]; upcase[1] = q[1];
+        const unsigned char EC[7] = {'E','X','A','M','P','L','E'};
+        for (int i = 0; i < 7; ++i) upcase[13 + i] = EC[i];
+        upcase[21] = 'C'; upcase[22] = 'O'; upcase[23] = 'M';
+        Check(DnsValidateReply(upcase, q),
+              "DNS reply echoing the name in a different case is accepted");
+        // compression pointer target outside the frame -> rejected (ID
+        // patched as above so the pointer walk is what fails)
+        std::vector<uint8_t> oob = r;
+        oob[0] = q[0]; oob[1] = q[1];
+        oob[12] = 0xC0; oob[13] = 0xFF;                    // target 0x00FF > len
+        Check(!DnsValidateReply(oob, q),
+              "out-of-range compression pointer is rejected");
+        // cached entries age: a 120s entry read 2s later serves TTL 118
+        DnsCache c8;
+        DnsCacheStore(&c8, q, r, 0x01010101);
+        c8.map.begin()->second.fetched_ms -= 2000;         // 2s in the cache
+        std::vector<uint8_t> out6;
+        bool aged = DnsCacheLookup(&c8, q2, &out6, 0x01010101);
+        Check(aged && out6.size() == r.size() && out6[35] == 0 &&
+                  out6[36] == 0 && out6[37] == 0 && out6[38] == 118,
+              "cached answer TTLs decrement by cache age (120s -> 118s)",
+              "aged=" + std::to_string(aged) +
+                  (aged ? (" ttl_byte=" + std::to_string((int)out6[38])) : ""));
+    }
+
+    // 13. v0.5.12 shared DNS contract: unsigned transaction IDs, opcode
+    // mask, AD/CD tolerance and RCODE classification on the SAME matcher.
+    {
+        int mismatches = 0;
+        for (uint32_t id = 0; id < 0x10000u; ++id) {
+            const auto sq = dns::BuildAQuery(static_cast<uint16_t>(id));
+            auto sr = sq;
+            sr[2] = static_cast<uint8_t>(sr[2] | 0x80);
+            if (sr.size() < 12 ||
+                dns::MatchReply(sr.data(), sr.size(), sq.data(), sq.size()).verdict
+                    != dns::Verdict::Ok) ++mismatches;
+        }
+        Check(mismatches == 0,
+              "shared DNS matcher accepts all 65536 unsigned transaction IDs",
+              "mismatches=" + std::to_string(mismatches));
+
+        auto q = dns::BuildAQuery(0x1280);
+        Check(q.size() >= 2 && q[0] == 0x12 && q[1] == 0x80,
+              "shared DNS builder writes 0x1280 without signed-char corruption");
+        auto r = q;
+        r[2] = 0x81; r[3] = 0x20;  // QR=1 + AD; opcode still QUERY
+        Check(dns::MatchReply(r.data(), r.size(), q.data(), q.size()).verdict
+                  == dns::Verdict::Ok,
+              "AD bit in the reply does not trigger the old opcode false-reject");
+        r[2] = 0xA1;              // opcode=1 in flags bits 11..14
+        Check(dns::MatchReply(r.data(), r.size(), q.data(), q.size()).verdict
+                  == dns::Verdict::Invalid,
+              "non-zero opcode is rejected by the 0x7800 mask");
+        r[2] = 0x81; r[3] = 0x02;
+        Check(dns::MatchReply(r.data(), r.size(), q.data(), q.size()).verdict
+                  == dns::Verdict::Refused,
+              "SERVFAIL is classified as Refused, not success");
+        r[3] = 0x03;
+        Check(dns::MatchReply(r.data(), r.size(), q.data(), q.size()).verdict
+                  == dns::Verdict::Refused,
+              "NXDOMAIN is classified as Refused, not success");
+        r[3] = 0x00;
+        r[r.size() - 4] = 0x00; r[r.size() - 3] = 28;  // QTYPE AAAA
+        Check(dns::MatchReply(r.data(), r.size(), q.data(), q.size()).verdict
+                  == dns::Verdict::Unmatched,
+              "reply with a different QTYPE is unmatched");
+        r.resize(r.size() - 1);
+        Check(dns::MatchReply(r.data(), r.size(), q.data(), q.size()).verdict
+                  != dns::Verdict::Ok,
+              "truncated question section is never accepted");
+    }
+
+    // 14. v0.6.0: REP classification travels the real SOCKS5 socket path.
+    // 0x06 (phone upstream dial timeout) must NOT be reported as Rejected.
+    {
+        const ExpAuth auth{"u", "p"};
+        struct Case { uint16_t port; ExpConnectFail want; const char* token; };
+        const Case cases[] = {
+            {6, ExpConnectFail::UpstreamTimeout, "UPSTREAM_TIMEOUT"},
+            {3, ExpConnectFail::UpstreamUnreachable, "UPSTREAM_UNREACHABLE"},
+            {1, ExpConnectFail::UpstreamRefused, "UPSTREAM_REFUSED"},
+        };
+        for (const auto& c : cases) {
+            std::string err;
+            ExpConnectFail got = ExpConnectFail::None;
+            SOCKET s = ExpSocks5TcpConnect("127.0.0.1", kPhonePort, auth,
+                                           inet_addr("203.0.113.7"),
+                                           htons(c.port), &err, nullptr,
+                                           nullptr, &got);
+            Check(s == INVALID_SOCKET && got == c.want &&
+                      err.find(c.token) != std::string::npos,
+                  (std::string("REP classification -> ") + c.token).c_str(),
+                  "reason=" + std::to_string((int)got) + " err=" + err);
+            if (s != INVALID_SOCKET) closesocket(s);
+        }
     }
 
     std::printf("\n=== RESULT: %d passed, %d failed ===\n",

@@ -1,4 +1,4 @@
-﻿package com.linkhelm.exp
+package com.linkhelm.exp
 
 import android.annotation.SuppressLint
 import android.app.*
@@ -21,6 +21,7 @@ import android.app.PendingIntent
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.security.SecureRandom
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 
@@ -68,15 +69,7 @@ object HostCredentials {
     fun ensurePassword(context: Context): String {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val existing = prefs.getString(KEY_PASSWORD, null)
-        // v1.4.5: also regenerate when a pre-1.4.5 install still holds a longer
-        // (16-char) password — the user explicitly asked for 10-char passwords.
         // v1.4.7: user contract is "letters AND digits, never letters-only".
-        // v1.5.0 BUGFIX: user-configured passwords are now HONORED. The old
-        // check demanded EXACTLY 10 generated-alphabet chars, so any password
-        // the user typed in Settings (different length or ordinary letters/
-        // digits) was silently replaced by a fresh random one on the next
-        // settings open / share start — reported as "settings cannot change name and password".
-        // Contract kept: non-blank, WPA2 bounds (8..63), letters AND digits.
         if (!existing.isNullOrBlank() && isValidPassword(existing)) return existing
         val generated = generatePassword()
         prefs.edit().putString(KEY_PASSWORD, generated).apply()
@@ -88,12 +81,6 @@ class HostService : Service() {
 
     private var proxyServer: ProxyServer? = null
     private var pendingServer: ProxyServer? = null
-    // v1.5.45 (beta1.0.1): file-transfer receiver (trial) — lives and dies with
-    // the sharing session, reuses the SOCKS5 credentials.
-    // beta1.0.93: file-transfer receiver moved to the FileTransferLive
-    // process-wide singleton (see FileTransfer.kt) — no longer a service field.
-    // v1.4.0: independent HTTP proxy module for iPhone / no-VPN clients (port 8081).
-    // Failure here is non-fatal — the SOCKS5 path stays fully independent.
     @Volatile
     private var httpProxyServer: HttpProxyServer? = null
     private var wakeLock: PowerManager.WakeLock? = null
@@ -126,39 +113,17 @@ class HostService : Service() {
     companion object {
         var isServiceRunning = false
 
-        // v1.5.0: live handle to the running service so the UI turbo toggle
-        // can resize the RUNNING worker pool immediately ("not the next share
+        // One diagnostic probe at a time across restarts; a late probe must
+        // never publish into a new session.
+        private val dnsProbeActive = AtomicBoolean(false)
+
         // start/stop, only the manual toggle"). Null when sharing is off — then the pref
-        // alone governs the next bindProxy, as before.
         @Volatile
         private var liveInstance: HostService? = null
 
         /** v1.5.0: apply the turbo toggle to the running pool, if sharing. */
         fun applyTurboModeLive(enabled: Boolean) {
             liveInstance?.applyTurbo(enabled)
-        }
-
-        /**
-         * v1.5.45 (beta1.0.1): (re)start the file-transfer receiver with the
-         * current save directory + SOCKS5 credentials, so picking a directory
-         * in the UI takes effect without restarting sharing. No-op (besides
-         * stopping) when no directory is set.
-         * beta1.0.93: delegates to the process-wide FileTransferLive singleton
-         * — the receiver no longer lives and dies with the sharing service
-         * (a client-mode phone must still be able to RECEIVE).
-         */
-        fun restartFileTransferLive() {
-            liveInstance?.applicationContext?.let { FileTransferLive.sync(it) }
-                ?: run { /* no service running: MainActivity also syncs on create */ }
-        }
-
-        /**
-         * v1.5.41: apply the SOCKS5 compatibility-mode toggle (Karing/Streisand) to the
-         * running proxy, if sharing. Null liveInstance → the pref alone governs
-         * the next bindProxy.
-         */
-        fun applySocksCompatLive(enabled: Boolean) {
-            liveInstance?.applyCompat(enabled)
         }
 
         /**
@@ -170,12 +135,7 @@ class HostService : Service() {
             return instance.applyAuth(user, pass)
         }
 
-        // v1.5.46 (beta1.0.2): 15min -> 5min.
-        // beta1.0.54: 5min -> 3min. The laptop tunnel gives up well before 5
         // minutes of dead air, so a watchdog that only fires after that is
-        // indistinguishable from "the phone died". Kept in beta1.0.55: the
-        // interval is harmless now that a resurrection no longer rebuilds the
-        // Wi-Fi Direct group on every tick (see `userStopped`).
         private const val WATCHDOG_INTERVAL_MS = 3 * 60 * 1000L
         private const val WATCHDOG_REQUEST_CODE = 1001
 
@@ -199,27 +159,9 @@ class HostService : Service() {
                 Intent(context, HostWatchdogReceiver::class.java),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
-            val triggerAt = SystemClock.elapsedRealtime() + WATCHDOG_INTERVAL_MS
-            try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !am.canScheduleExactAlarms()) {
-                    am.setAndAllowWhileIdle(
-                        AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi
-                    )
-                } else {
-                    am.setExactAndAllowWhileIdle(
-                        AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi
-                    )
-                }
-            } catch (_: SecurityException) {
-                // Exact alarms revoked between the check and the call —
-                // inexact scheduling still beats having no watchdog at all.
-                try {
-                    am.setAndAllowWhileIdle(
-                        AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi
-                    )
-                } catch (_: Exception) {
-                }
-            }
+            DebugUtils.scheduleExactOrIdle(
+                am, SystemClock.elapsedRealtime() + WATCHDOG_INTERVAL_MS, pi, "HostService"
+            )
         }
 
         /**
@@ -257,12 +199,6 @@ class HostService : Service() {
          * the friendly part is now the app brand instead of the old project name. */
         const val DEFAULT_SSID = "DIRECT-LinkHelm"
 
-        // v1.5.1: UDP self-test candidate pool — IDENTICAL order to the
-        // Windows client (main.py UDP_CHECK_DNS_POOL), so both ends report
-        // the same resolver on success and the "DNS mismatch between the two ends" confusion
-        // disappears. 119 first (user-confirmed phone upstream).
-        private val UDP_SELF_TEST_DNS_POOL =
-            listOf("119.29.29.29", "223.5.5.5", "114.114.114.114")
         // v1.3.1: standard Android Wi-Fi Direct group-owner subnet. Used as the
         // last-resort display address and as the basis for the client allow-list.
         private const val CANONICAL_GO_ADDRESS = "192.168.49.1"
@@ -349,18 +285,6 @@ class HostService : Service() {
         proxyServer?.applyTurboMode(enabled)
     }
 
-    /** v1.5.45 (beta1.0.1): rebuild the file-transfer receiver from current prefs.
-     *  beta1.0.93: delegates to the shared singleton (kept for the share-start
-     *  path — syncs dir/creds but never tears the receiver down on share stop). */
-    private fun restartFileTransfer() {
-        FileTransferLive.sync(this)
-    }
-
-    /** v1.5.41: live SOCKS5 compatibility-mode toggle on the running proxy (no share restart). */
-    private fun applyCompat(enabled: Boolean) {
-        proxyServer?.applyCompatMode(enabled)
-    }
-
     /** v1.5.43: live SOCKS5 credential update on the running proxy (no share restart). */
     private fun applyAuth(user: String, pass: String): Boolean {
         val server = proxyServer ?: return false
@@ -406,9 +330,6 @@ class HostService : Service() {
 
         if (intent?.action == "STOP") {
             // beta1.0.55: this flag is now diagnostic only (see its field
-            // comment) — the persisted sharing flag is cleared on every
-            // teardown. It still marks the difference between "the user turned
-            // sharing off" and "the system took the service away" in the log.
             userStopped = true
             stateEpoch.incrementAndGet()
             isServiceRunning = false
@@ -449,8 +370,6 @@ class HostService : Service() {
             }
             acquireLocks()
             // beta1.0.54: a repeat onStartCommand must re-arm the watchdog —
-            // if an OEM killed us and START_STICKY handed us a null intent,
-            // the old code returned here without re-arming it.
             scheduleWatchdog(this)
             return START_STICKY
         }
@@ -472,8 +391,6 @@ class HostService : Service() {
         }
         acquireLocks()
 
-        // v1.5.33: arm the anti-battery-saver watchdog for as long as the
-        // sharing flag is set (see HostWatchdogReceiver).
         // beta1.0.54: the alarm is the only channel again (3 min).
         scheduleWatchdog(this)
 
@@ -487,14 +404,6 @@ class HostService : Service() {
     private fun setupWifiDirectGroup() {
         // v1.3 fix: do not unconditionally tear down an existing group. If we are
         // already the group owner and the group looks usable, reuse it. This avoids
-        // disconnecting an in-progress Windows client and the "Busy" errors that come
-        // from rapid remove/create cycles.
-        // v1.5.31 fix: "reuse" is only valid when the live group's credentials still
-        // match the saved settings. stopGroupAndService() tears the group down
-        // asynchronously, so a quick stop→restart (settings save / random refresh)
-        // used to find the OLD group still alive and silently reuse it — new
-        // SSID/password never took effect. Now a credential mismatch forces a
-        // remove + recreate with the fresh values.
         p2pManager.requestGroupInfo(p2pChannel) { group ->
             if (group != null && group.isGroupOwner) {
                 val prefs = getSharedPreferences("linkhelm_prefs", MODE_PRIVATE)
@@ -610,10 +519,6 @@ class HostService : Service() {
                 return@requestGroupInfo
             }
             val ifaceName: String? = runCatching { group.`interface` }.getOrNull()
-            // v1.5.43 performance: the P2P callbacks run on the MAIN thread and
-            // NetworkInterface enumeration (findBoundP2pIpv4) is a potentially
-            // slow system call — resolving it there caused the reported
-            // "the stutter when starting sharing". The whole address resolution now runs on a
             // worker; bindProxy itself is thread-safe (it only publishes state).
             thread(name = "HostService-AddrResolve", isDaemon = true) {
                 val localIp = findBoundP2pIpv4(ifaceName)
@@ -629,9 +534,6 @@ class HostService : Service() {
                         stateHandler.postDelayed({ waitForP2pAddressAndBind(epoch, attempt + 1) }, backoffMs)
                     } else {
                         // v1.3.1: the group IS formed (we are group owner) — never fail
-                        // just because the interface address could not be resolved.
-                        // Bind the wildcard address now; the display IP falls back to
-                        // the any-interface scan, then the canonical GO address.
                         Log.w("HostService", "P2P IPv4 unresolved on '$ifaceName' after retries; binding wildcard anyway")
                         bindProxy(epoch, ifaceName, null)
                     }
@@ -660,12 +562,6 @@ class HostService : Service() {
         if (epoch != stateEpoch.get() || !isServiceRunning) return
         val displayIp = ip ?: findP2pIpv4OnAnyInterface() ?: CANONICAL_GO_ADDRESS
         publishEndpoint(STATUS_BINDING, ip = displayIp, iface = ifaceName)
-        // v1.4.8: Turbo mode (user toggle, persisted) — raises the SOCKS5 worker
-        // pool ceiling for many-device hosts. Off by default; the UI suggests
-        // enabling it once more than 3 real downstream devices show up. Takes
-        // effect on the next share session (pool is built here).
-        // v1.4.82: normal 500 -> 480, turbo 1000 -> 800 (plan "normal 480, turbo 800");
-        // per-IP dynamic quotas live in ProxyServer itself.
         val turboMode = getSharedPreferences("linkhelm_prefs", MODE_PRIVATE)
             .getBoolean("turbo_mode", false)
         // v1.5.43: SOCKS5 credentials (RFC 1929) — built-in fixed values by default, editable in settings
@@ -677,26 +573,10 @@ class HostService : Service() {
             ?: ProxyServer.DEFAULT_SOCKS_PASS
         val config: ProxyServer.Config = ProxyServer.Config(
             bindAddress = "0.0.0.0",
-            // v1.5.45 (beta1.0.1): the thread ceiling is no longer set here.
-            // Resource profiles (threads + session caps + per-device quotas +
-            // UDP idle) are applied via applyTurboMode/applyCompatMode below;
-            // the Config defaults are the STANDARD profile.
             // v1.3.2: loopback MUST be allowed — the bind-time SOCKS self-test
             // connects from 127.0.0.1 and was rejected by the P2P-only allow-list
-            // (field symptom: SOCKS_HANDSHAKE_FAILED + "pending assignment"). Loopback is only
-            // reachable from the phone itself, so this widens nothing externally;
-            // remote clients are still restricted to the P2P /24.
             allowedClientRanges = listOf("127.0.0.0/8", cidrFor(displayIp)),
-            // v1.5.34: standby lane B on 8082 stays — the Windows side no
-            // longer runs the lane router, but it DOES fail over to :8082
-            // when :8080 is unreachable (probe-driven tunnel rebuild). If
-            // 8082 cannot bind (rare), ProxyServer degrades to single-port
-            // mode by itself and everything keeps working.
             secondaryPort = 8082,
-            // v1.5.32: briefly wait for a quota slot on burst instead of
-            // refusing — refusals used to count as lane failures on the
-            // Windows router and short phone-side stalls used to degrade
-            // BOTH lanes (the "both lanes unavailable" blackout).
             quotaWaitMs = 1_500L,
             socksUser = socksUser,
             socksPass = socksPass
@@ -721,9 +601,6 @@ class HostService : Service() {
                 return@thread
             }
             // Self-test against loopback: with a wildcard bind the loopback is always
-            // routed to the same listening socket, so this validates the listener and
-            // the SOCKS5 handshake independently of interface address resolution.
-            // v1.3.2: one retry — a freshly bound accept queue can transiently
             // refuse on some devices; only fail after the retry also errors.
             var handshakeError = socksSelfTest("127.0.0.1", config.port, config.socksUser, config.socksPass)
             if (handshakeError != null && epoch == stateEpoch.get() && isServiceRunning) {
@@ -747,9 +624,6 @@ class HostService : Service() {
             val socksCompat = getSharedPreferences("linkhelm_prefs", MODE_PRIVATE)
                 .getBoolean("socks_compat_mode", false)
             if (socksCompat) server.applyCompatMode(true)
-            // v1.5.45 (beta1.0.1): file-transfer receiver. beta1.0.93: sync
-            // the process-wide singleton (dir + current creds) — the receiver
-            // itself is independent of the sharing session now.
             FileTransferLive.sync(this)
             // v1.4.0: independent HTTP proxy module (iPhone proxy-free / no-VPN clients).
             // Non-fatal: its failure never downgrades the SOCKS5 session.
@@ -758,12 +632,6 @@ class HostService : Service() {
             Log.i("HostService", "SOCKS_READY on 0.0.0.0:${config.port} (display=$displayIp, iface=${ifaceName ?: "?"}, httpProxy=$httpPort)")
             updateNotification("✓ Sharing Active ($displayIp:${config.port})")
 
-            // v1.4.4: downstream-device roster — poll the SOCKS server's roster
-            // and publish to the UI so the host can see (and kick) connected
-            // clients. v1.4.7: the UI roster hides the phone's own traffic
-            // (bind-time SOCKS self-test from 127.x, and connections the phone
-            // itself makes via its 192.168.49.1 GO address) — they are not
-            // downstream devices. The data-plane snapshot stays complete;
             // filtering is display-only (control plane only, data plane untouched).
             thread(name = "Client-Monitor", isDaemon = true) {
                 while (epoch == stateEpoch.get() && isServiceRunning && proxyServer === server) {
@@ -779,39 +647,37 @@ class HostService : Service() {
                 }
             }
 
-            // v1.4.3: UDP connectivity self-check (non-fatal, background). Sends one real query to a
-            // public DNS via the local SOCKS5 UDP ASSOCIATE: success = local UDP relay + egress UDP path all OK.
-            // v1.4.4: respect the user toggle (can be turned off on the share page); when off, state it explicitly instead of probing silently.
             // v1.4.81 bugfix: a single DNS attempt with a 5s timeout was too brittle — one packet
             // dropped by cellular UDP QoS showed a red cross. Now it retries with the next candidate; only all-fail counts as failure.
-            // v1.5.1: the candidate pool now matches the Windows side exactly (119 -> 223 -> 114, same order),
-            // and the actually successful DNS is shown truthfully — previously the phone always preferred 223.5.5.5
-            // while the desktop preferred 119.29.29.29, so both ends reported "success" with different DNS
-            // ("UDP DNS mismatch yet matched"), contradicting each other during troubleshooting.
             thread(name = "UDP-SelfTest", isDaemon = true) {
-                val autoProbe = getSharedPreferences("linkhelm_prefs", MODE_PRIVATE)
-                    .getBoolean("udp_auto_probe", true)
+                val prefs = getSharedPreferences("linkhelm_prefs", MODE_PRIVATE)
+                fun enabled() = prefs.getBoolean("udp_auto_probe", true)
                 if (epoch != stateEpoch.get() || !isServiceRunning) return@thread
-                if (!autoProbe) {
+                if (!enabled()) {
                     publishUdpStatus(L10n.tr("Auto probe disabled", "自动检测已关闭"))
                     return@thread
                 }
-                publishUdpStatus(L10n.tr("Probing... (single deep probe via the UDP relay, first success wins)", "检测中…（经 UDP 中继单点深度探测，任一候选成功即过）"))
-                // beta1.0.4: collapse the old multi-probe into ONE deep probe that
-                // short-circuits on the first working candidate (was: every chain
-                // had to pass). Same relay path, far fewer live connections.
-                val success = UpstreamNetworkManager.deepProbe(
-                    "127.0.0.1", config.port,
-                    user = config.socksUser, pass = config.socksPass
-                )
-                if (epoch != stateEpoch.get() || !isServiceRunning) return@thread
-                val status = if (success != null) {
-                    L10n.tr("OK (via UDP relay to $success:53, connectivity diagnostics only)", "✓ 正常（经 UDP 中继到 $success:53，仅用于连通性诊断）")
-                } else {
-                    L10n.tr("Failed: all candidates unreachable", "✗ 失败：所有候选均不可达")
+                if (!dnsProbeActive.compareAndSet(false, true)) return@thread
+                try {
+                    publishUdpStatus(L10n.tr("Probing... (one UDP ASSOCIATE, first success wins)", "检测中…（单个 UDP 关联，任一候选成功即过）"))
+                    val success = UpstreamNetworkManager.deepProbe(
+                        "127.0.0.1", config.port,
+                        user = config.socksUser, pass = config.socksPass,
+                        cancelled = { epoch != stateEpoch.get() || !isServiceRunning || !enabled() }
+                    )
+                    val stale = epoch != stateEpoch.get() || !isServiceRunning || !enabled()
+                    if (!stale) {
+                        val status = if (success != null) {
+                            L10n.tr("OK (via UDP relay to $success:53, connectivity diagnostics only)", "✓ 正常（经 UDP 中继到 $success:53，仅用于连通性诊断）")
+                        } else {
+                            L10n.tr("Failed: all candidates unreachable", "✗ 失败：所有候选均不可达")
+                        }
+                        publishUdpStatus(status)
+                        Log.i("HostService", "UDP self-test: $status")
+                    }
+                } finally {
+                    dnsProbeActive.set(false)
                 }
-                publishUdpStatus(status)
-                Log.i("HostService", "UDP self-test: $status")
             }
         }
     }
@@ -919,39 +785,26 @@ class HostService : Service() {
             java.net.Socket().use { socket ->
                 socket.connect(java.net.InetSocketAddress(host, port), SELF_TEST_TIMEOUT_MS)
                 socket.soTimeout = SELF_TEST_TIMEOUT_MS
-                // v1.5.43: host now requires RFC 1929 — offer no-auth AND user/pass,
-                // then answer the subnegotiation when the server selects 0x02.
-                socket.getOutputStream().write(byteArrayOf(0x05, 0x02, 0x00, 0x02))
-                socket.getOutputStream().flush()
-                val reply = ByteArray(2)
-                var read = 0
-                val input = socket.getInputStream()
-                while (read < 2) {
-                    val n = input.read(reply, read, 2 - read)
-                    if (n < 0) break
-                    read += n
+                // v1.5.43: the host requires RFC 1929 — the shared STRICT
+                // greeting fails when the server picks no-auth.
+                val reason = Socks5Parser.clientGreeting(
+                    socket.getInputStream(), socket.getOutputStream(),
+                    socksUser, socksPass, Socks5Parser.AuthPolicy.STRICT
+                )
+                when {
+                    reason == null -> null
+                    reason.startsWith("short_greeting:") ->
+                        "short reply (${reason.substringAfter(':')} bytes)"
+                    reason.startsWith("short_auth:") ->
+                        "short auth reply (${reason.substringAfter(':')} bytes)"
+                    reason.startsWith("bad_version:") ->
+                        "bad version ${reason.substringAfter(':')}"
+                    reason.startsWith("method_rejected:") ->
+                        "method refused ${reason.substringAfter(':')}"
+                    reason == "no_auth_offered" ->
+                        "server accepted no-auth (auth not enforced?)"
+                    else -> "auth failed (bad credentials?)"   // auth_failed
                 }
-                if (read < 2) return "short reply ($read bytes)"
-                if (reply[0] != 0x05.toByte()) return "bad version 0x%02x".format(reply[0])
-                when (reply[1].toInt() and 0xFF) {
-                    0x02 -> {
-                        val auth = Socks5Parser.buildUserPassRequest(socksUser, socksPass)
-                        socket.getOutputStream().write(auth)
-                        socket.getOutputStream().flush()
-                        val authReply = ByteArray(2)
-                        var got = 0
-                        while (got < 2) {
-                            val n = input.read(authReply, got, 2 - got)
-                            if (n < 0) break
-                            got += n
-                        }
-                        if (got < 2) return "short auth reply ($got bytes)"
-                        if (authReply[1] != 0x00.toByte()) return "auth failed (bad credentials?)"
-                    }
-                    0x00 -> return "server accepted no-auth (auth not enforced?)"
-                    else -> return "method refused 0x%02x".format(reply[1])
-                }
-                null
             }
         } catch (e: Exception) {
             "${e.javaClass.simpleName}: ${e.message}"
@@ -969,69 +822,15 @@ class HostService : Service() {
 
         val alarmManager = getSystemService(Context.ALARM_SERVICE) as AlarmManager
 
-        // beta1.0.53: two staggered restart alarms (1s and 6s) instead of one.
-        // A single FLAG_ONE_SHOT slot is silently dropped by several OEM
-        // "recent apps cleared" implementations; the second slot is what
-        // actually brings sharing back on those devices.
         for (slot in intArrayOf(0, 1)) {
             val code = if (slot == 0) 1 else 2
             val delayMs = if (slot == 0) 1_000L else 6_000L
-            val pendingIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                PendingIntent.getForegroundService(
-                    applicationContext, code, restartIntent,
-                    PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE
-                )
-            } else {
-                PendingIntent.getService(
-                    applicationContext, code, restartIntent,
-                    PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE
-                )
-            }
-            val triggerTime = SystemClock.elapsedRealtime() + delayMs
-            try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    if (alarmManager.canScheduleExactAlarms()) {
-                        alarmManager.setExactAndAllowWhileIdle(
-                            AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                            triggerTime,
-                            pendingIntent
-                        )
-                    } else {
-                        alarmManager.setAndAllowWhileIdle(
-                            AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                            triggerTime,
-                            pendingIntent
-                        )
-                    }
-                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    alarmManager.setExactAndAllowWhileIdle(
-                        AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                        triggerTime,
-                        pendingIntent
-                    )
-                } else {
-                    alarmManager.set(
-                        AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                        triggerTime,
-                        pendingIntent
-                    )
-                }
-            } catch (e: SecurityException) {
-                Log.e("HostService", "Exact alarm permission missing, using inexact fallback", e)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    alarmManager.setAndAllowWhileIdle(
-                        AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                        triggerTime,
-                        pendingIntent
-                    )
-                } else {
-                    alarmManager.set(
-                        AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                        triggerTime,
-                        pendingIntent
-                    )
-                }
-            }
+            val pendingIntent =
+                DebugUtils.restartPendingIntent(applicationContext, code, restartIntent)
+            DebugUtils.scheduleExactOrIdle(
+                alarmManager, SystemClock.elapsedRealtime() + delayMs,
+                pendingIntent, "HostService"
+            )
         }
 
         super.onTaskRemoved(rootIntent)
@@ -1067,9 +866,7 @@ class HostService : Service() {
         wakeLock?.acquire()
 
         val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        // v1.4.2: LOW_LATENCY mode (API 29+) keeps the Wi-Fi chip out of power-save
         // between packets — the main source of the "i/o timeout" blips clients saw.
-        // FULL_HIGH_PERF stays as the pre-Q fallback.
         val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
             WifiManager.WIFI_MODE_FULL_LOW_LATENCY
         else
@@ -1091,13 +888,7 @@ class HostService : Service() {
 
     override fun onDestroy() {
         val prefs = getSharedPreferences("linkhelm_prefs", Context.MODE_PRIVATE)
-        // beta1.0.55: back to beta1.0.52 behaviour — the flag is cleared on
-        // EVERY teardown, including a system reclaim. Leaving it set made the
-        // watchdog resurrect the service, and every resurrection re-formed the
-        // Wi-Fi Direct group under the laptop (see the field comment on
-        // `userStopped`). Resurrection is therefore limited to the cases where
         // Android never ran onDestroy() at all (a hard kill): there the flag is
-        // still set, so the watchdog can bring sharing back as before.
         if (!userStopped) {
             Log.w("HostService", "onDestroy without a user stop — the system is reclaiming the service")
         }
@@ -1106,8 +897,6 @@ class HostService : Service() {
         stateEpoch.incrementAndGet()
         stateHandler.removeCallbacksAndMessages(null)
         stopProxyLocked()
-        // beta1.0.93: the file-transfer receiver is a process-wide singleton
-        // and deliberately SURVIVES the sharing service — a client-mode phone
         // (connected to the peer's hotspot, sharing off) must stay receivable.
         resetEndpoint()
         unregisterP2pRecoveryReceiver()

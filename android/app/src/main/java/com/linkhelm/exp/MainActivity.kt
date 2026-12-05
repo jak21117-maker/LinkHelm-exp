@@ -106,20 +106,6 @@ private val LightColorScheme = lightColorScheme(
     onPrimaryContainer = LightPrimaryTeal
 )
 
-@Composable
-fun LinkHelmTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
-    content: @Composable () -> Unit
-) {
-    val colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme
-
-    MaterialTheme(
-        colorScheme = colorScheme,
-        // Add typography here if needed
-        content = content
-    )
-}
-
 data class HostInfo(
     val ssid: String,
     val pass: String,
@@ -136,6 +122,12 @@ class MainActivity : ComponentActivity(), WifiP2pManager.ConnectionInfoListener 
 
     private var hostInfoState = mutableStateOf<HostInfo?>(null)
     private var logState = mutableStateListOf<String>()
+
+    /** Bounded UI log: reverse rendering must not grow without limit. */
+    private fun appendUiLog(line: String) {
+        logState.add(line)
+        while (logState.size > 400) logState.removeAt(0)
+    }
     // Fix (v1.2, P0-A): HostService now runs in the SAME process and publishes a
     // Compose-observable EndpointState, so reads are always fresh and auto-refresh.
     private var clientIp = mutableStateOf(HostService.endpointState.ip ?: "192.168.49.1")
@@ -168,9 +160,6 @@ class MainActivity : ComponentActivity(), WifiP2pManager.ConnectionInfoListener 
         // Load saved band preference
         selectedBand.intValue = getSharedPreferences("linkhelm_prefs", Context.MODE_PRIVATE).getInt("selected_band", 1)
 
-        // beta1.0.93: ensure the FT receiver from app start — the receiver is
-        // independent of sharing now, so a client-mode phone (sharing off,
-        // connected to the peer's hotspot) is still able to RECEIVE files.
         runCatching { FileTransferLive.sync(this) }
 
         checkPermissions()
@@ -190,27 +179,35 @@ class MainActivity : ComponentActivity(), WifiP2pManager.ConnectionInfoListener 
         }
     }
 
+    @Composable
+    fun NavTab(selected: Boolean, onClick: () -> Unit, icon: ImageVector, label: String) {
+        Tab(
+            selected = selected,
+            onClick = onClick,
+            text = {
+                Text(label,
+                    color = if (selected) MaterialTheme.colorScheme.primary else Color.Gray,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal)
+            },
+            icon = {
+                Icon(icon, contentDescription = null,
+                    tint = if (selected) MaterialTheme.colorScheme.primary else Color.Gray)
+            }
+        )
+    }
+
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable
     fun MainScreen() {
         Scaffold(
             topBar = {
-                if (showSettings.value) {
-                    CenterAlignedTopAppBar(
-                        title = { Text(L10n.tr("Settings", "设置"), fontWeight = FontWeight.Black, fontSize = 18.sp) },
-                        navigationIcon = {
-                            IconButton(onClick = { showSettings.value = false }) {
-                                Icon(Icons.Default.ArrowBack, contentDescription = L10n.tr("Back", "返回"))
-                            }
-                        },
-                        colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
-                            containerColor = MaterialTheme.colorScheme.background,
-                            titleContentColor = MaterialTheme.colorScheme.primary
-                        )
-                    )
-                } else {
-                    CenterAlignedTopAppBar(
-                        title = {
+                // One app bar for both screens; settings mode swaps the
+                // title and the back/navigation slots.
+                CenterAlignedTopAppBar(
+                    title = {
+                        if (showSettings.value) {
+                            Text(L10n.tr("Settings", "设置"), fontWeight = FontWeight.Black, fontSize = 18.sp)
+                        } else {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Image(
                                     painter = painterResource(id = R.drawable.app_logo),
@@ -231,18 +228,27 @@ class MainActivity : ComponentActivity(), WifiP2pManager.ConnectionInfoListener 
                                     )
                                 }
                             }
-                        },
-                        actions = {
+                        }
+                    },
+                    navigationIcon = {
+                        if (showSettings.value) {
+                            IconButton(onClick = { showSettings.value = false }) {
+                                Icon(Icons.Default.ArrowBack, contentDescription = L10n.tr("Back", "返回"))
+                            }
+                        }
+                    },
+                    actions = {
+                        if (!showSettings.value) {
                             IconButton(onClick = { showSettings.value = true }) {
                                 Icon(Icons.Default.Settings, contentDescription = L10n.tr("Settings", "设置"))
                             }
-                        },
-                        colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
-                            containerColor = MaterialTheme.colorScheme.background,
-                            titleContentColor = MaterialTheme.colorScheme.primary
-                        )
+                        }
+                    },
+                    colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.background,
+                        titleContentColor = MaterialTheme.colorScheme.primary
                     )
-                }
+                )
             }
         ) { padding ->
             // v1.5.44: the settings page can exceed one screen (Wi-Fi card + SOCKS5 account card)
@@ -271,45 +277,17 @@ class MainActivity : ComponentActivity(), WifiP2pManager.ConnectionInfoListener 
                         }
                     }
                 ) {
-                    // Tab 1: Share (Host)
-                    Tab(
+                    NavTab(
                         selected = selectedTab.intValue == 0,
                         onClick = { selectedTab.intValue = 0 },
-                        text = {
-                            Text(
-                                L10n.tr("Share (Host)", "分享 (主机)"),
-                                // Use Theme primary color instead of hardcoded CyberTeal
-                                color = if (selectedTab.intValue == 0) MaterialTheme.colorScheme.primary else Color.Gray,
-                                fontWeight = if (selectedTab.intValue == 0) FontWeight.Bold else FontWeight.Normal
-                            )
-                        },
-                        icon = {
-                            Icon(
-                                Icons.Default.Share,
-                                contentDescription = null,
-                                tint = if (selectedTab.intValue == 0) MaterialTheme.colorScheme.primary else Color.Gray
-                            )
-                        }
+                        icon = Icons.Default.Share,
+                        label = L10n.tr("Share (Host)", "分享 (主机)")
                     )
-
-                    // Tab 2: Connect (Client)
-                    Tab(
+                    NavTab(
                         selected = selectedTab.intValue == 1,
                         onClick = { selectedTab.intValue = 1 },
-                        text = {
-                            Text(
-                                L10n.tr("Connect", "连接"),
-                                color = if (selectedTab.intValue == 1) MaterialTheme.colorScheme.primary else Color.Gray,
-                                fontWeight = if (selectedTab.intValue == 1) FontWeight.Bold else FontWeight.Normal
-                            )
-                        },
-                        icon = {
-                            Icon(
-                                Icons.Default.VpnLock,
-                                contentDescription = null,
-                                tint = if (selectedTab.intValue == 1) MaterialTheme.colorScheme.primary else Color.Gray
-                            )
-                        }
+                        icon = Icons.Default.VpnLock,
+                        label = L10n.tr("Connect", "连接")
                     )
                 }
 
@@ -370,19 +348,9 @@ class MainActivity : ComponentActivity(), WifiP2pManager.ConnectionInfoListener 
     fun SettingsScreen() {
         val prefs = remember { getSharedPreferences("linkhelm_prefs", Context.MODE_PRIVATE) }
         var ssid by remember { mutableStateOf(prefs.getString("wifi_ssid", HostService.DEFAULT_SSID) ?: HostService.DEFAULT_SSID) }
-        // Minimal hardening: no default password — a random one is generated on first use
-        // and persisted, instead of shipping the well-known "87654321".
-        // v1.5.0: initialize from prefs directly — ensurePassword() here used to
-        // OVERWRITE a just-saved custom password that didn't match the old
-        // exactly-10-char rule before the user even saw it.
         var password by remember { mutableStateOf(prefs.getString("wifi_password", null) ?: HostCredentials.ensurePassword(this@MainActivity)) }
         var passwordVisible by remember { mutableStateOf(false) }
 
-        // v1.5.0 rate limiting (user contract):
-        // - save: min 10s between saves;
-        // - random refresh: min 5s between refreshes, and ≥5 refreshes inside
-        //   a 60s window are refused until the window slides open again
-        //   ("5 or more times within a minute prompts a retry-later hint; waiting 1-2 minutes allows continuing").
         var lastSaveAt by remember { mutableStateOf(0L) }
         var lastRefreshAt by remember { mutableStateOf(0L) }
         val refreshTimestamps = remember { mutableStateListOf<Long>() }
@@ -406,201 +374,181 @@ class MainActivity : ComponentActivity(), WifiP2pManager.ConnectionInfoListener 
         }
 
         // --- Language (UI i18n) ---
-        Card(
-            modifier = Modifier.fillMaxWidth().padding(16.dp),
-            shape = RoundedCornerShape(16.dp),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.1f))
+        SurfaceCard(
+            modifier = Modifier.padding(16.dp),
+            title = L10n.tr("Language", "语言"),
+            titleSpacing = 8.dp
         ) {
-            Column(modifier = Modifier.padding(16.dp)) {
-                Text(
-                    L10n.tr("Language", "语言"),
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    val langEn = L10nLang.value == "en"
-                    FilledTonalButton(
-                        onClick = {
-                            L10nLang.value = "en"
-                            prefs.edit().putString("language", "en").apply()
-                        },
-                        modifier = Modifier.weight(1f),
-                        colors = if (langEn) ButtonDefaults.filledTonalButtonColors()
-                        else ButtonDefaults.filledTonalButtonColors(
-                            containerColor = MaterialTheme.colorScheme.surfaceVariant,
-                            contentColor = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    ) { Text("English") }
-                    FilledTonalButton(
-                        onClick = {
-                            L10nLang.value = "zh"
-                            prefs.edit().putString("language", "zh").apply()
-                        },
-                        modifier = Modifier.weight(1f),
-                        colors = if (!langEn) ButtonDefaults.filledTonalButtonColors()
-                        else ButtonDefaults.filledTonalButtonColors(
-                            containerColor = MaterialTheme.colorScheme.surfaceVariant,
-                            contentColor = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    ) { Text(L10n.tr("Chinese", "中文")) }
-                }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                val langEn = L10nLang.value == "en"
+                FilledTonalButton(
+                    onClick = {
+                        L10nLang.value = "en"
+                        prefs.edit().putString("language", "en").apply()
+                    },
+                    modifier = Modifier.weight(1f),
+                    colors = if (langEn) ButtonDefaults.filledTonalButtonColors()
+                    else ButtonDefaults.filledTonalButtonColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                ) { Text("English") }
+                FilledTonalButton(
+                    onClick = {
+                        L10nLang.value = "zh"
+                        prefs.edit().putString("language", "zh").apply()
+                    },
+                    modifier = Modifier.weight(1f),
+                    colors = if (!langEn) ButtonDefaults.filledTonalButtonColors()
+                    else ButtonDefaults.filledTonalButtonColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                ) { Text(L10n.tr("Chinese", "中文")) }
             }
-        }
+    }
 
-        Card(
-            modifier = Modifier.fillMaxWidth().padding(16.dp),
-            shape = RoundedCornerShape(16.dp),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.1f))
+
+        SurfaceCard(
+            modifier = Modifier.padding(16.dp),
+            title = L10n.tr("Wi-Fi Settings", "Wi-Fi 设置"),
+            titleSpacing = 16.dp
         ) {
-            Column(modifier = Modifier.padding(16.dp)) {
-                Text(L10n.tr("Wi-Fi Settings", "Wi-Fi 设置"), fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
-                Spacer(modifier = Modifier.height(16.dp))
 
-                OutlinedTextField(
-                    value = ssid,
-                    onValueChange = { ssid = it },
-                    label = { Text("SSID") },
-                    modifier = Modifier.fillMaxWidth(),
-                    leadingIcon = { Icon(Icons.Default.Wifi, null) },
-                    shape = RoundedCornerShape(12.dp),
-                    singleLine = true
-                )
+            OutlinedTextField(
+                value = ssid,
+                onValueChange = { ssid = it },
+                label = { Text("SSID") },
+                modifier = Modifier.fillMaxWidth(),
+                leadingIcon = { Icon(Icons.Default.Wifi, null) },
+                shape = RoundedCornerShape(12.dp),
+                singleLine = true
+            )
 
-                Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(12.dp))
 
-                OutlinedTextField(
-                    value = password,
-                    onValueChange = { password = it },
-                    label = { Text(L10n.tr("Password (8-63 chars, letters and digits required)", "密码（8-63位，须含字母和数字）")) },
-                    modifier = Modifier.fillMaxWidth(),
-                    leadingIcon = { Icon(Icons.Default.Lock, null) },
-                    trailingIcon = {
-                        IconButton(onClick = { passwordVisible = !passwordVisible }) {
-                            Icon(
-                                if (passwordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                contentDescription = if (passwordVisible) L10n.tr("Hide password", "隐藏密码") else L10n.tr("Show password", "显示密码")
-                            )
-                        }
-                    },
-                    visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
-                    shape = RoundedCornerShape(12.dp),
-                    singleLine = true
-                )
+            OutlinedTextField(
+                value = password,
+                onValueChange = { password = it },
+                label = { Text(L10n.tr("Password (8-63 chars, letters and digits required)", "密码（8-63位，须含字母和数字）")) },
+                modifier = Modifier.fillMaxWidth(),
+                leadingIcon = { Icon(Icons.Default.Lock, null) },
+                trailingIcon = {
+                    IconButton(onClick = { passwordVisible = !passwordVisible }) {
+                        Icon(
+                            if (passwordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                            contentDescription = if (passwordVisible) L10n.tr("Hide password", "隐藏密码") else L10n.tr("Show password", "显示密码")
+                        )
+                    }
+                },
+                visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                shape = RoundedCornerShape(12.dp),
+                singleLine = true
+            )
 
-                Spacer(modifier = Modifier.height(20.dp))
+            Spacer(modifier = Modifier.height(20.dp))
 
-                Button(
-                    onClick = {
-                        // v1.5.0: validate BEFORE saving — invalid input must be
-                        // refused loudly, never silently regenerated.
-                        // v1.5.31: Wi-Fi Direct group names must keep the
-                        // spec-mandated "DIRECT-" prefix — auto-complete it so
-                        // typing just "LinkHelm" works instead of failing at
-                        // createGroup on the device.
-                        if (!ssid.trim().startsWith("DIRECT-")) {
-                            ssid = "DIRECT-" + ssid.trim().trimStart('-')
-                            Toast.makeText(
-                                this@MainActivity,
-                                L10n.tr("Wi-Fi Direct name must keep the DIRECT- prefix; auto-completed: $ssid", "Wi-Fi Direct 名称需保留 DIRECT- 前缀，已自动补全：$ssid"),
-                                Toast.LENGTH_LONG
-                            ).show()
-                        }
-                        if (ssid.isBlank() || ssid.encodeToByteArray().size > 32) {
-                            Toast.makeText(this@MainActivity, L10n.tr("SSID must not be empty or exceed 32 bytes", "SSID 不能为空且不能超过 32 字节"), Toast.LENGTH_SHORT).show()
-                            return@Button
-                        }
-                        if (!HostCredentials.isValidPassword(password)) {
-                            Toast.makeText(this@MainActivity, L10n.tr("Password must be 8-63 chars with both letters and digits", "密码需 8-63 位且同时包含字母和数字"), Toast.LENGTH_SHORT).show()
-                            return@Button
-                        }
-                        val now = System.currentTimeMillis()
-                        val remain = 10_000 - (now - lastSaveAt)
-                        if (remain > 0) {
-                            Toast.makeText(this@MainActivity, L10n.tr("Saving too frequent. Try again in ${"%.0f".format(remain / 1000.0)} s", "保存太频繁，请 ${"%.0f".format(remain / 1000.0)} 秒后再试"), Toast.LENGTH_SHORT).show()
-                            return@Button
-                        }
-                        confirmAndRun(
-                            L10n.tr("Confirm network settings change", "确认更改网络设置"),
-                            L10n.tr("The network name or password will be changed${if (isHostRunning.value) " and sharing will restart automatically" else ""}.\nConnected devices must re-enter the new credentials.", "网络名称或密码将被更改${if (isHostRunning.value) "，分享将自动重启" else ""}。\n已连接的设备需要重新输入新凭据。"),
-                        ) {
-                            lastSaveAt = System.currentTimeMillis()
-                            prefs.edit()
-                                .putString("wifi_ssid", ssid)
-                                .putString("wifi_password", password)
-                                .apply()
-                            Toast.makeText(this@MainActivity, L10n.tr("Saved", "已保存"), Toast.LENGTH_SHORT).show()
-                            restartHostIfRunning()
-                            showSettings.value = false
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth().height(52.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.primary,
-                        contentColor = MaterialTheme.colorScheme.background
-                    ),
-                    shape = RoundedCornerShape(16.dp)
-                ) {
-                    Icon(Icons.Default.Save, null)
-                    Spacer(Modifier.width(8.dp))
-                    Text(L10n.tr("Save", "保存"), fontWeight = FontWeight.ExtraBold, letterSpacing = 1.sp)
-                }
-
-                Spacer(modifier = Modifier.height(12.dp))
-
-                // v1.5.0: manual random refresh — works while sharing (the host
-                // restarts so the new passphrase takes effect). Double-confirm +
-                // 5s spacing + sliding 60s-window limit of 5.
-                OutlinedButton(
-                    onClick = {
-                        val now = System.currentTimeMillis()
-                        val remain = 5_000 - (now - lastRefreshAt)
-                        if (remain > 0) {
-                            Toast.makeText(this@MainActivity, L10n.tr("Refresh too frequent. Try again in ${"%.0f".format(remain / 1000.0)} s", "刷新太频繁，请 ${"%.0f".format(remain / 1000.0)} 秒后再试"), Toast.LENGTH_SHORT).show()
-                            return@OutlinedButton
-                        }
-                        refreshTimestamps.removeAll { it < now - 60_000 }
-                        if (refreshTimestamps.size >= 5) {
-                            val waitS = (refreshTimestamps.first() + 60_000 - now) / 1000 + 1
-                            Toast.makeText(
-                                this@MainActivity,
-                                L10n.tr("Random refresh too frequent (5 times within 1 minute). Retry in about ${waitS.coerceAtLeast(60)} s", "随机刷新过于频繁（1 分钟内已达 5 次），请约 ${waitS.coerceAtLeast(60)} 秒后重试"),
-                                Toast.LENGTH_LONG
-                            ).show()
-                            return@OutlinedButton
-                        }
-                        confirmAndRun(
-                            L10n.tr("Confirm random password refresh", "确认随机刷新密码"),
-                            L10n.tr("A new random password will be generated${if (isHostRunning.value) " and sharing will restart automatically" else ""}.\nConnected devices must re-enter the new credentials.", "将生成新的随机密码${if (isHostRunning.value) "，分享将自动重启" else ""}。\n已连接的设备需要重新输入新凭据。"),
-                        ) {
-                            lastRefreshAt = System.currentTimeMillis()
-                            refreshTimestamps.add(System.currentTimeMillis())
-                            val generated = HostCredentials.generatePassword()
-                            prefs.edit().putString("wifi_password", generated).apply()
-                            password = generated
-                            passwordVisible = false
-                            Toast.makeText(this@MainActivity, L10n.tr("New password generated: $generated", "新密码已生成：$generated"), Toast.LENGTH_LONG).show()
-                            restartHostIfRunning()
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth().height(48.dp),
-                    shape = RoundedCornerShape(16.dp)
-                ) {
-                    Icon(Icons.Default.Refresh, null)
-                    Spacer(Modifier.width(8.dp))
-                    Text(L10n.tr("Randomize password", "随机刷新密码"), fontWeight = FontWeight.Bold)
-                }
+            Button(
+                onClick = {
+                    // v1.5.0: validate BEFORE saving — invalid input must be
+                    // refused loudly, never silently regenerated.
+                    if (!ssid.trim().startsWith("DIRECT-")) {
+                        ssid = "DIRECT-" + ssid.trim().trimStart('-')
+                        Toast.makeText(
+                            this@MainActivity,
+                            L10n.tr("Wi-Fi Direct name must keep the DIRECT- prefix; auto-completed: $ssid", "Wi-Fi Direct 名称需保留 DIRECT- 前缀，已自动补全：$ssid"),
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                    if (ssid.isBlank() || ssid.encodeToByteArray().size > 32) {
+                        Toast.makeText(this@MainActivity, L10n.tr("SSID must not be empty or exceed 32 bytes", "SSID 不能为空且不能超过 32 字节"), Toast.LENGTH_SHORT).show()
+                        return@Button
+                    }
+                    if (!HostCredentials.isValidPassword(password)) {
+                        Toast.makeText(this@MainActivity, L10n.tr("Password must be 8-63 chars with both letters and digits", "密码需 8-63 位且同时包含字母和数字"), Toast.LENGTH_SHORT).show()
+                        return@Button
+                    }
+                    val now = System.currentTimeMillis()
+                    val remain = 10_000 - (now - lastSaveAt)
+                    if (remain > 0) {
+                        Toast.makeText(this@MainActivity, L10n.tr("Saving too frequent. Try again in ${"%.0f".format(remain / 1000.0)} s", "保存太频繁，请 ${"%.0f".format(remain / 1000.0)} 秒后再试"), Toast.LENGTH_SHORT).show()
+                        return@Button
+                    }
+                    confirmAndRun(
+                        L10n.tr("Confirm network settings change", "确认更改网络设置"),
+                        L10n.tr("The network name or password will be changed${if (isHostRunning.value) " and sharing will restart automatically" else ""}.\nConnected devices must re-enter the new credentials.", "网络名称或密码将被更改${if (isHostRunning.value) "，分享将自动重启" else ""}。\n已连接的设备需要重新输入新凭据。"),
+                    ) {
+                        lastSaveAt = System.currentTimeMillis()
+                        prefs.edit()
+                            .putString("wifi_ssid", ssid)
+                            .putString("wifi_password", password)
+                            .apply()
+                        Toast.makeText(this@MainActivity, L10n.tr("Saved", "已保存"), Toast.LENGTH_SHORT).show()
+                        restartHostIfRunning()
+                        showSettings.value = false
+                    }
+                },
+                modifier = Modifier.fillMaxWidth().height(52.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.background
+                ),
+                shape = RoundedCornerShape(16.dp)
+            ) {
+                Icon(Icons.Default.Save, null)
+                Spacer(Modifier.width(8.dp))
+                Text(L10n.tr("Save", "保存"), fontWeight = FontWeight.ExtraBold, letterSpacing = 1.sp)
             }
-        }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            OutlinedButton(
+                onClick = {
+                    val now = System.currentTimeMillis()
+                    val remain = 5_000 - (now - lastRefreshAt)
+                    if (remain > 0) {
+                        Toast.makeText(this@MainActivity, L10n.tr("Refresh too frequent. Try again in ${"%.0f".format(remain / 1000.0)} s", "刷新太频繁，请 ${"%.0f".format(remain / 1000.0)} 秒后再试"), Toast.LENGTH_SHORT).show()
+                        return@OutlinedButton
+                    }
+                    refreshTimestamps.removeAll { it < now - 60_000 }
+                    if (refreshTimestamps.size >= 5) {
+                        val waitS = (refreshTimestamps.first() + 60_000 - now) / 1000 + 1
+                        Toast.makeText(
+                            this@MainActivity,
+                            L10n.tr("Random refresh too frequent (5 times within 1 minute). Retry in about ${waitS.coerceAtLeast(60)} s", "随机刷新过于频繁（1 分钟内已达 5 次），请约 ${waitS.coerceAtLeast(60)} 秒后重试"),
+                            Toast.LENGTH_LONG
+                        ).show()
+                        return@OutlinedButton
+                    }
+                    confirmAndRun(
+                        L10n.tr("Confirm random password refresh", "确认随机刷新密码"),
+                        L10n.tr("A new random password will be generated${if (isHostRunning.value) " and sharing will restart automatically" else ""}.\nConnected devices must re-enter the new credentials.", "将生成新的随机密码${if (isHostRunning.value) "，分享将自动重启" else ""}。\n已连接的设备需要重新输入新凭据。"),
+                    ) {
+                        lastRefreshAt = System.currentTimeMillis()
+                        refreshTimestamps.add(System.currentTimeMillis())
+                        val generated = HostCredentials.generatePassword()
+                        prefs.edit().putString("wifi_password", generated).apply()
+                        password = generated
+                        passwordVisible = false
+                        Toast.makeText(this@MainActivity, L10n.tr("New password generated: $generated", "新密码已生成：$generated"), Toast.LENGTH_LONG).show()
+                        restartHostIfRunning()
+                    }
+                },
+                modifier = Modifier.fillMaxWidth().height(48.dp),
+                shape = RoundedCornerShape(16.dp)
+            ) {
+                Icon(Icons.Default.Refresh, null)
+                Spacer(Modifier.width(8.dp))
+                Text(L10n.tr("Randomize password", "随机刷新密码"), fontWeight = FontWeight.Bold)
+            }
+    }
+
 
         // v1.5.43: SOCKS5 account settings - built-in fixed credentials by default (never randomized);
         // editable here only; 8-13 alphanumeric characters; changes take effect immediately
-        // (new connections authenticate with the new credentials); no "edit without effect" issue.
         var socksUser by remember {
             mutableStateOf(prefs.getString("socks_user", ProxyServer.DEFAULT_SOCKS_USER) ?: ProxyServer.DEFAULT_SOCKS_USER)
         }
@@ -609,99 +557,95 @@ class MainActivity : ComponentActivity(), WifiP2pManager.ConnectionInfoListener 
         }
         var socksPassVisible by remember { mutableStateOf(false) }
         Spacer(modifier = Modifier.height(16.dp))
-        Card(
-            modifier = Modifier.fillMaxWidth().padding(16.dp),
-            shape = RoundedCornerShape(16.dp),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.1f))
+        SurfaceCard(
+            modifier = Modifier.padding(16.dp),
+            title = L10n.tr("SOCKS5 Account", "SOCKS5 账户"),
+            titleSpacing = 4.dp
         ) {
-            Column(modifier = Modifier.padding(16.dp)) {
-                Text(L10n.tr("SOCKS5 Account", "SOCKS5 账户"), fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    L10n.tr("Clients (desktop / Karing / Streisand, etc.) must use this account and password to connect. ", "客户端（电脑端 / Karing / Streisand 等）连接时必须使用此账号密码。") +
-                        L10n.tr("The defaults are fixed and never randomized; change them manually here only (8-13 alphanumeric characters).", "默认值固定不变；只能在此手动修改（8-13 位英文字母和数字），没有随机刷新。"),
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Spacer(modifier = Modifier.height(12.dp))
+            Text(
+                L10n.tr("Clients (desktop / Karing / Streisand, etc.) must use this account and password to connect. ", "客户端（电脑端 / Karing / Streisand 等）连接时必须使用此账号密码。") +
+                    L10n.tr("The defaults are fixed and never randomized; change them manually here only (8-13 alphanumeric characters).", "默认值固定不变；只能在此手动修改（8-13 位英文字母和数字），没有随机刷新。"),
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(12.dp))
 
-                OutlinedTextField(
-                    value = socksUser,
-                    onValueChange = { socksUser = it },
-                    label = { Text(L10n.tr("Username (8-13 alphanumeric)", "账号（8-13 位字母数字）")) },
-                    modifier = Modifier.fillMaxWidth(),
-                    leadingIcon = { Icon(Icons.Default.Person, null) },
-                    shape = RoundedCornerShape(12.dp),
-                    singleLine = true
-                )
+            OutlinedTextField(
+                value = socksUser,
+                onValueChange = { socksUser = it },
+                label = { Text(L10n.tr("Username (8-13 alphanumeric)", "账号（8-13 位字母数字）")) },
+                modifier = Modifier.fillMaxWidth(),
+                leadingIcon = { Icon(Icons.Default.Person, null) },
+                shape = RoundedCornerShape(12.dp),
+                singleLine = true
+            )
 
-                Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(12.dp))
 
-                OutlinedTextField(
-                    value = socksPass,
-                    onValueChange = { socksPass = it },
-                    label = { Text(L10n.tr("Password (8-13 alphanumeric)", "密码（8-13 位字母数字）")) },
-                    modifier = Modifier.fillMaxWidth(),
-                    leadingIcon = { Icon(Icons.Default.Lock, null) },
-                    trailingIcon = {
-                        IconButton(onClick = { socksPassVisible = !socksPassVisible }) {
-                            Icon(
-                                imageVector = if (socksPassVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                contentDescription = if (socksPassVisible) L10n.tr("Hide password", "隐藏密码") else L10n.tr("Show password", "显示密码")
-                            )
-                        }
-                    },
-                    shape = RoundedCornerShape(12.dp),
-                    visualTransformation = if (socksPassVisible) VisualTransformation.None else PasswordVisualTransformation(),
-                    singleLine = true
-                )
+            OutlinedTextField(
+                value = socksPass,
+                onValueChange = { socksPass = it },
+                label = { Text(L10n.tr("Password (8-13 alphanumeric)", "密码（8-13 位字母数字）")) },
+                modifier = Modifier.fillMaxWidth(),
+                leadingIcon = { Icon(Icons.Default.Lock, null) },
+                trailingIcon = {
+                    IconButton(onClick = { socksPassVisible = !socksPassVisible }) {
+                        Icon(
+                            imageVector = if (socksPassVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                            contentDescription = if (socksPassVisible) L10n.tr("Hide password", "隐藏密码") else L10n.tr("Show password", "显示密码")
+                        )
+                    }
+                },
+                shape = RoundedCornerShape(12.dp),
+                visualTransformation = if (socksPassVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                singleLine = true
+            )
 
-                Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(16.dp))
 
-                Button(
-                    onClick = {
-                        val u = socksUser.trim()
-                        val p = socksPass.trim()
-                        if (!ProxyServer.SOCKS_CREDENTIAL_REGEX.matches(u) ||
-                            !ProxyServer.SOCKS_CREDENTIAL_REGEX.matches(p)
-                        ) {
-                            Toast.makeText(
-                                this@MainActivity,
-                                L10n.tr("Username/password must be 8-13 alphanumeric characters", "账号/密码需 8-13 位英文字母和数字组合"),
-                                Toast.LENGTH_LONG
-                            ).show()
-                            return@Button
-                        }
-                        confirmAndRun(
-                            L10n.tr("Confirm SOCKS5 account change", "确认更改 SOCKS5 账户"),
-                            L10n.tr("Changes take effect immediately (new connections authenticate with the new credentials).\n", "更改后立即生效（新连接按新凭据认证）。\n") +
-                                L10n.tr("All clients (desktop / Karing / Streisand) must reconnect with the new credentials.", "所有客户端（电脑端 / Karing / Streisand）需同步使用新凭据重新连接。")
-                        ) {
-                            prefs.edit()
-                                .putString("socks_user", u)
-                                .putString("socks_pass", p)
-                                .apply()
-                            // Takes effect immediately while sharing is running; otherwise read from prefs on next start.
-                            HostService.applySocksAuthLive(u, p)
-                            socksUser = u
-                            socksPass = p
-                            Toast.makeText(this@MainActivity, L10n.tr("SOCKS5 account updated, effective immediately", "SOCKS5 账户已更新，立即生效"), Toast.LENGTH_LONG).show()
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth().height(52.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.primary,
-                        contentColor = MaterialTheme.colorScheme.background
-                    ),
-                    shape = RoundedCornerShape(16.dp)
-                ) {
-                    Icon(Icons.Default.Save, null)
-                    Spacer(Modifier.width(8.dp))
-                    Text(L10n.tr("Save Account", "保存账户"), fontWeight = FontWeight.ExtraBold, letterSpacing = 1.sp)
-                }
+            Button(
+                onClick = {
+                    val u = socksUser.trim()
+                    val p = socksPass.trim()
+                    if (!ProxyServer.SOCKS_CREDENTIAL_REGEX.matches(u) ||
+                        !ProxyServer.SOCKS_CREDENTIAL_REGEX.matches(p)
+                    ) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            L10n.tr("Username/password must be 8-13 alphanumeric characters", "账号/密码需 8-13 位英文字母和数字组合"),
+                            Toast.LENGTH_LONG
+                        ).show()
+                        return@Button
+                    }
+                    confirmAndRun(
+                        L10n.tr("Confirm SOCKS5 account change", "确认更改 SOCKS5 账户"),
+                        L10n.tr("Changes take effect immediately (new connections authenticate with the new credentials).\n", "更改后立即生效（新连接按新凭据认证）。\n") +
+                            L10n.tr("All clients (desktop / Karing / Streisand) must reconnect with the new credentials.", "所有客户端（电脑端 / Karing / Streisand）需同步使用新凭据重新连接。")
+                    ) {
+                        prefs.edit()
+                            .putString("socks_user", u)
+                            .putString("socks_pass", p)
+                            .apply()
+                        // Takes effect immediately while sharing is running; otherwise read from prefs on next start.
+                        HostService.applySocksAuthLive(u, p)
+                        socksUser = u
+                        socksPass = p
+                        Toast.makeText(this@MainActivity, L10n.tr("SOCKS5 account updated, effective immediately", "SOCKS5 账户已更新，立即生效"), Toast.LENGTH_LONG).show()
+                    }
+                },
+                modifier = Modifier.fillMaxWidth().height(52.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.background
+                ),
+                shape = RoundedCornerShape(16.dp)
+            ) {
+                Icon(Icons.Default.Save, null)
+                Spacer(Modifier.width(8.dp))
+                Text(L10n.tr("Save Account", "保存账户"), fontWeight = FontWeight.ExtraBold, letterSpacing = 1.sp)
             }
-        }
+    }
+
     }
 
     @Composable
@@ -811,10 +755,6 @@ class MainActivity : ComponentActivity(), WifiP2pManager.ConnectionInfoListener 
         // Host Info Card (Update for contrast)
         AnimatedVisibility(visible = hostInfoState.value != null) {
             hostInfoState.value?.let { info ->
-                // Fix (v1.2, P0-A): observe the service-published endpoint state directly.
-                // Any status change (WAITING_FOR_IP → BINDING → SOCKS_READY) recomposes
-                // this card automatically; "Host service running" no longer implies the
-                // proxy port is ready.
                 val endpoint = HostService.observableEndpoint.value
                 val displayIp = endpoint.ip
                     ?: (if (isHostRunning.value) L10n.tr("Pending (expected 192.168.49.1, for reference only)", "待分配（预期 192.168.49.1，仅供参考）") else info.ip)
@@ -838,12 +778,9 @@ class MainActivity : ComponentActivity(), WifiP2pManager.ConnectionInfoListener 
                         InfoRow(label = L10n.tr("Password", "密码"), value = info.pass)
                         InfoRow(label = L10n.tr("Proxy IP", "代理 IP"), value = displayIp)
                         InfoRow(label = L10n.tr("Proxy Port", "代理端口"), value = displayPort)
-                        // v1.5.4: show the host app version so the phone and the
-                        // Windows EXE can be paired/verified at a glance in the
-                        // field (matches LinkHelm Desktop v1.5.4).
                         InfoRow(
                             label = L10n.tr("Local version", "本机版本"),
-                            value = "v" + BuildConfig.VERSION_NAME + L10n.tr(" (recommended with LinkHelm Desktop)", "（建议与 LinkHelm Desktop 配合使用）")
+                            value = BuildConfig.VERSION_NAME + L10n.tr(" (recommended with LinkHelm Desktop)", "（建议与 LinkHelm Desktop 配合使用）")
                         )
                         // v1.4.3: UDP self-check result (auto-detected once SOCKS is ready, non-fatal)
                         // v1.4.4: disclose probing behavior + provide an off switch (review advice: users must know and control it)
@@ -859,8 +796,10 @@ class MainActivity : ComponentActivity(), WifiP2pManager.ConnectionInfoListener 
                                 )
                             }
                             Row(verticalAlignment = Alignment.CenterVertically) {
+                                // candidate list rendered from the shared pool constant
+                                val poolText = UpstreamNetworkManager.UDP_SELF_TEST_DNS_POOL.joinToString(" -> ")
                                 Text(
-                                    L10n.tr("Auto probe sends DNS queries via the local UDP relay using the candidate pool (119.29.29.29 -> 223.5.5.5 -> 114.114.114.114) for connectivity diagnostics only; it does not affect actual forwarding.", "自动检测会经本机 UDP 中继按候选池（119.29.29.29 → 223.5.5.5 → 114.114.114.114）发送 DNS 查询，仅用于连通性诊断，不影响实际转发。"),
+                                    L10n.tr("Auto probe sends DNS queries via the local UDP relay using the candidate pool ($poolText) for connectivity diagnostics only; it does not affect actual forwarding.", "自动检测会经本机 UDP 中继按候选池（$poolText）发送 DNS 查询，仅用于连通性诊断，不影响实际转发。"),
                                     fontSize = 11.sp,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.weight(1f)
@@ -910,9 +849,6 @@ class MainActivity : ComponentActivity(), WifiP2pManager.ConnectionInfoListener 
                                 Text(L10n.tr("Re-detect P2P IP", "重新检测 P2P IP"), fontSize = 13.sp)
                             }
                         }
-                        // v1.4.8: Turbo mode - manual toggle at the bottom of the first section (off by default).
-                        // Shows an "enable recommended" hint with more than 3 real downstream devices; a dialog
-                        // confirms the extra power draw; changes apply on the next share (thread pool built at bind time).
                         val ctxForTurbo = LocalContext.current
                         var turboOn by remember {
                             mutableStateOf(
@@ -972,9 +908,6 @@ class MainActivity : ComponentActivity(), WifiP2pManager.ConnectionInfoListener 
                                     )
                                 }
                             }
-                            // beta1.0.3: with 3+ downstream devices (host excluded),
-                            // nudge the user toward turbo mode — its 1400-session
-                            // shared budget is what multi-device hosts need.
                             if (realDeviceCount >= 3 && !turboOn) {
                                 Spacer(modifier = Modifier.height(2.dp))
                                 Text(
@@ -986,13 +919,7 @@ class MainActivity : ComponentActivity(), WifiP2pManager.ConnectionInfoListener 
                                     color = Color(0xFFE65100)
                                 )
                             }
-                            // beta1.0.51: the old "compatibility micro-kernel"
-                            // toggle is RETIRED — multi-port UDP source tracking
-                            // and per-target precise replies are now ALWAYS ON.
-                            // They used to sit behind this switch, which nobody
-                            // ever enabled, so socket-rotating clients
-                            // (Karing/Streisand pools, power-saving rebuilds)
-                            // silently lost UDP ("check OK, game gets nothing").
+                            // Multi-target UDP with per-target replies is always on.
                             Spacer(modifier = Modifier.height(6.dp))
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Column(modifier = Modifier.weight(1f)) {
@@ -1022,37 +949,15 @@ class MainActivity : ComponentActivity(), WifiP2pManager.ConnectionInfoListener 
         // v1.4.1: iPhone proxy-free entry moved to the bottom of the share page; tap to expand/collapse the guide
         Spacer(modifier = Modifier.height(20.dp))
         var showIphoneGuide by remember { mutableStateOf(false) }
-        Card(
-            modifier = Modifier.fillMaxWidth().clickable { showIphoneGuide = !showIphoneGuide },
-            shape = RoundedCornerShape(16.dp),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.1f))
-        ) {
-            Row(
-                modifier = Modifier.padding(14.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(
-                    Icons.Default.PhoneIphone,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary
-                )
-                Spacer(modifier = Modifier.width(12.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(L10n.tr("iOS proxy-free networking (no app)", "iOS 免APP联网"), fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
-                    Text(
-                        L10n.tr("No VPN needed: browse via the system Wi-Fi manual HTTP proxy - tap to ${if (showIphoneGuide) "collapse" else "expand"}", "无需 VPN，用系统 Wi-Fi 手动 HTTP 代理上网 · 点击${if (showIphoneGuide) "收起" else "展开"}"),
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Icon(
-                    if (showIphoneGuide) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
+        ExpandableRow(
+            icon = Icons.Default.PhoneIphone,
+            title = L10n.tr("iOS proxy-free networking (no app)", "iOS 免APP联网"),
+            subtitle = L10n.tr(
+                "No VPN needed: browse via the system Wi-Fi manual HTTP proxy - tap to ${if (showIphoneGuide) "collapse" else "expand"}",
+                "无需 VPN，用系统 Wi-Fi 手动 HTTP 代理上网 · 点击${if (showIphoneGuide) "收起" else "展开"}"),
+            expanded = showIphoneGuide,
+            onToggle = { showIphoneGuide = !showIphoneGuide }
+        )
         AnimatedVisibility(visible = showIphoneGuide) {
             Column { Spacer(modifier = Modifier.height(12.dp)); IphoneShareView() }
         }
@@ -1063,42 +968,24 @@ class MainActivity : ComponentActivity(), WifiP2pManager.ConnectionInfoListener 
         var showDevices by remember { mutableStateOf(false) }
         val endpointNow = HostService.observableEndpoint.value
         val activeCount = endpointNow.clients.count { !it.blocked && it.activeConnections > 0 }
-        Card(
-            modifier = Modifier.fillMaxWidth().clickable { showDevices = !showDevices },
-            shape = RoundedCornerShape(16.dp),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.1f))
-        ) {
-            Row(
-                modifier = Modifier.padding(14.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(
-                    Icons.Default.Devices,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary
-                )
-                Spacer(modifier = Modifier.width(12.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(L10n.tr("Connected devices", "已连接设备"), fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
-                    Text(
-                        if (isHostRunning.value) {
-                            if (activeCount > 0) L10n.tr("$activeCount device(s) online - tap to ${if (showDevices) "collapse" else "expand"}", "$activeCount 台设备在线 · 点击${if (showDevices) "收起" else "展开"}")
-                            else L10n.tr("No devices online - tap to ${if (showDevices) "collapse" else "expand"}", "暂无设备在线 · 点击${if (showDevices) "收起" else "展开"}")
-                        } else {
-                            L10n.tr("Start sharing to view and manage connected devices here - tap to ${if (showDevices) "collapse" else "expand"}", "启动分享后可在此查看并管理接入设备 · 点击${if (showDevices) "收起" else "展开"}")
-                        },
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+        ExpandableRow(
+            icon = Icons.Default.Devices,
+            title = L10n.tr("Connected devices", "已连接设备"),
+            subtitle = if (isHostRunning.value) {
+                if (activeCount > 0) {
+                    L10n.tr("$activeCount device(s) online - tap to ${if (showDevices) "collapse" else "expand"}",
+                            "$activeCount 台设备在线 · 点击${if (showDevices) "收起" else "展开"}")
+                } else {
+                    L10n.tr("No devices online - tap to ${if (showDevices) "collapse" else "expand"}",
+                            "暂无设备在线 · 点击${if (showDevices) "收起" else "展开"}")
                 }
-                Icon(
-                    if (showDevices) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
+            } else {
+                L10n.tr("Start sharing to view and manage connected devices here - tap to ${if (showDevices) "collapse" else "expand"}",
+                        "启动分享后可在此查看并管理接入设备 · 点击${if (showDevices) "收起" else "展开"}")
+            },
+            expanded = showDevices,
+            onToggle = { showDevices = !showDevices }
+        )
         AnimatedVisibility(visible = showDevices) {
             Column { Spacer(modifier = Modifier.height(12.dp)); ConnectedDevicesCard(endpointNow) }
         }
@@ -1268,115 +1155,109 @@ class MainActivity : ComponentActivity(), WifiP2pManager.ConnectionInfoListener 
             ConflictCard(message = L10n.tr("Hotspot sharing is running; the connection cannot start during sharing.", "热点分享正在运行，分享期间无法启动连接。"))
         }
 
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp),
-            // FIXED: Uses the theme surface color
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.1f))
+        SurfaceCard(
+            title = L10n.tr("Host address", "主机地址"),
+            titleSpacing = 12.dp
         ) {
-            Column(modifier = Modifier.padding(16.dp)) {
-                Text(L10n.tr("Host address", "主机地址"), fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
-                Spacer(modifier = Modifier.height(12.dp))
 
-                OutlinedTextField(
-                    value = clientIp.value,
-                    onValueChange = { clientIp.value = it },
-                    label = { Text(L10n.tr("Host IP address", "主机 IP 地址")) },
-                    modifier = Modifier.fillMaxWidth(),
-                    leadingIcon = { Icon(Icons.Default.Lan, null) },
-                    shape = RoundedCornerShape(12.dp),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    singleLine = true,
-                    enabled = !isClientRunning.value && !isHostRunning.value
-                )
+            OutlinedTextField(
+                value = clientIp.value,
+                onValueChange = { clientIp.value = it },
+                label = { Text(L10n.tr("Host IP address", "主机 IP 地址")) },
+                modifier = Modifier.fillMaxWidth(),
+                leadingIcon = { Icon(Icons.Default.Lan, null) },
+                shape = RoundedCornerShape(12.dp),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                singleLine = true,
+                enabled = !isClientRunning.value && !isHostRunning.value
+            )
 
-                Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(8.dp))
 
-                OutlinedTextField(
-                    value = clientPort.value,
-                    onValueChange = { clientPort.value = it },
-                    label = { Text(L10n.tr("Port", "端口")) },
-                    modifier = Modifier.fillMaxWidth(),
-                    leadingIcon = { Icon(Icons.Default.Numbers, null) },
-                    shape = RoundedCornerShape(12.dp),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    singleLine = true,
-                    enabled = !isClientRunning.value && !isHostRunning.value
-                )
+            OutlinedTextField(
+                value = clientPort.value,
+                onValueChange = { clientPort.value = it },
+                label = { Text(L10n.tr("Port", "端口")) },
+                modifier = Modifier.fillMaxWidth(),
+                leadingIcon = { Icon(Icons.Default.Numbers, null) },
+                shape = RoundedCornerShape(12.dp),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                singleLine = true,
+                enabled = !isClientRunning.value && !isHostRunning.value
+            )
 
-                Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(8.dp))
 
-                // v1.5.43: SOCKS5 credentials (host enforces authentication) - pre-fills the identical
-                // initial credentials on both ends; editable when connecting (matches the host settings page).
-                OutlinedTextField(
-                    value = clientUser.value,
-                    onValueChange = { clientUser.value = it },
-                    label = { Text(L10n.tr("SOCKS5 username (8-13 alphanumeric)", "SOCKS5 账号（8-13 位字母数字）")) },
-                    modifier = Modifier.fillMaxWidth(),
-                    leadingIcon = { Icon(Icons.Default.Person, null) },
-                    shape = RoundedCornerShape(12.dp),
-                    singleLine = true,
-                    enabled = !isClientRunning.value && !isHostRunning.value
-                )
+            // v1.5.43: SOCKS5 credentials (host enforces authentication) - pre-fills the identical
+            // initial credentials on both ends; editable when connecting (matches the host settings page).
+            OutlinedTextField(
+                value = clientUser.value,
+                onValueChange = { clientUser.value = it },
+                label = { Text(L10n.tr("SOCKS5 username (8-13 alphanumeric)", "SOCKS5 账号（8-13 位字母数字）")) },
+                modifier = Modifier.fillMaxWidth(),
+                leadingIcon = { Icon(Icons.Default.Person, null) },
+                shape = RoundedCornerShape(12.dp),
+                singleLine = true,
+                enabled = !isClientRunning.value && !isHostRunning.value
+            )
 
-                Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(8.dp))
 
-                var clientPassVisible by remember { mutableStateOf(false) }
-                OutlinedTextField(
-                    value = clientPass.value,
-                    onValueChange = { clientPass.value = it },
-                    label = { Text(L10n.tr("SOCKS5 password (8-13 alphanumeric)", "SOCKS5 密码（8-13 位字母数字）")) },
-                    modifier = Modifier.fillMaxWidth(),
-                    leadingIcon = { Icon(Icons.Default.Lock, null) },
-                    trailingIcon = {
-                        IconButton(onClick = { clientPassVisible = !clientPassVisible }) {
-                            Icon(
-                                imageVector = if (clientPassVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                contentDescription = if (clientPassVisible) L10n.tr("Hide password", "隐藏密码") else L10n.tr("Show password", "显示密码")
-                            )
-                        }
-                    },
-                    shape = RoundedCornerShape(12.dp),
-                    visualTransformation = if (clientPassVisible) VisualTransformation.None else PasswordVisualTransformation(),
-                    singleLine = true,
-                    enabled = !isClientRunning.value && !isHostRunning.value
-                )
-
-                Spacer(modifier = Modifier.height(16.dp))
-
-                if (!isClientRunning.value) {
-                    Button(
-                        onClick = { handleConnectClient() },
-                        modifier = Modifier.fillMaxWidth().height(52.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = MaterialTheme.colorScheme.primary,
-                            contentColor = MaterialTheme.colorScheme.background
-                        ),
-                        shape = RoundedCornerShape(16.dp),
-                        enabled = !isHostRunning.value
-                    ) {
-                        Icon(Icons.Default.PlayArrow, null)
-                        Spacer(Modifier.width(8.dp))
-                        Text(L10n.tr("Start Connection", "启动连接"), fontWeight = FontWeight.ExtraBold, letterSpacing = 1.sp)
+            var clientPassVisible by remember { mutableStateOf(false) }
+            OutlinedTextField(
+                value = clientPass.value,
+                onValueChange = { clientPass.value = it },
+                label = { Text(L10n.tr("SOCKS5 password (8-13 alphanumeric)", "SOCKS5 密码（8-13 位字母数字）")) },
+                modifier = Modifier.fillMaxWidth(),
+                leadingIcon = { Icon(Icons.Default.Lock, null) },
+                trailingIcon = {
+                    IconButton(onClick = { clientPassVisible = !clientPassVisible }) {
+                        Icon(
+                            imageVector = if (clientPassVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                            contentDescription = if (clientPassVisible) L10n.tr("Hide password", "隐藏密码") else L10n.tr("Show password", "显示密码")
+                        )
                     }
-                } else {
-                    Button(
-                        onClick = { handleStopClient() },
-                        modifier = Modifier.fillMaxWidth().height(52.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = Color(0xFFB00020),
-                            contentColor = Color.White
-                        ),
-                        shape = RoundedCornerShape(16.dp)
-                    ) {
-                        Icon(Icons.Default.Stop, null)
-                        Spacer(Modifier.width(8.dp))
-                        Text(L10n.tr("Stop Connection", "停止连接"), fontWeight = FontWeight.ExtraBold)
-                    }
+                },
+                shape = RoundedCornerShape(12.dp),
+                visualTransformation = if (clientPassVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                singleLine = true,
+                enabled = !isClientRunning.value && !isHostRunning.value
+            )
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            if (!isClientRunning.value) {
+                Button(
+                    onClick = { handleConnectClient() },
+                    modifier = Modifier.fillMaxWidth().height(52.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.background
+                    ),
+                    shape = RoundedCornerShape(16.dp),
+                    enabled = !isHostRunning.value
+                ) {
+                    Icon(Icons.Default.PlayArrow, null)
+                    Spacer(Modifier.width(8.dp))
+                    Text(L10n.tr("Start Connection", "启动连接"), fontWeight = FontWeight.ExtraBold, letterSpacing = 1.sp)
+                }
+            } else {
+                Button(
+                    onClick = { handleStopClient() },
+                    modifier = Modifier.fillMaxWidth().height(52.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFFB00020),
+                        contentColor = Color.White
+                    ),
+                    shape = RoundedCornerShape(16.dp)
+                ) {
+                    Icon(Icons.Default.Stop, null)
+                    Spacer(Modifier.width(8.dp))
+                    Text(L10n.tr("Stop Connection", "停止连接"), fontWeight = FontWeight.ExtraBold)
                 }
             }
-        }
+    }
+
 
         if (isClientRunning.value) {
             Spacer(modifier = Modifier.height(8.dp))
@@ -1424,22 +1305,23 @@ class MainActivity : ComponentActivity(), WifiP2pManager.ConnectionInfoListener 
         }
     }
 
-    /** v1.4.3: UDP live test - with the VPN active, DNS queries go through tun2socks to the host SOCKS5 UDP relay. */
+    /** This app is excluded from its own VPN: the result is a local direct
+     *  diagnostic only and does NOT prove the tunnel path. */
     private fun runUdpCheck() {
-        logState.add(L10n.tr("Probing UDP (DNS query ${UdpProbe.DEFAULT_DNS_HOST}:53 via the connection tunnel)...", "UDP 检测中（DNS 查询 ${UdpProbe.DEFAULT_DNS_HOST}:53 经连接隧道）..."))
+        appendUiLog(L10n.tr("DNS check from this app (${UdpProbe.DEFAULT_DNS_HOST}:53, local direct - VPN excludes this app)...", "DNS 检测（本机直连 ${UdpProbe.DEFAULT_DNS_HOST}:53；VPN 已排除本应用，不代表隧道）..."))
         thread {
             val error = UdpProbe.dnsQueryViaUdp()
             runOnUiThread {
-                logState.add(
-                    if (error == null) L10n.tr("UDP reachable: OK (query returned via the tunnel)", "✓ UDP 连通：正常（查询已从隧道返回）")
-                    else L10n.tr("UDP unreachable: $error", "✗ UDP 不通：$error")
+                appendUiLog(
+                    if (error == null) L10n.tr("DNS reachable from this app (local direct check; does NOT prove the VPN tunnel)", "✓ 本机 DNS 可达（仅本机直连检测，不代表 VPN 隧道）")
+                    else L10n.tr("DNS unreachable: $error", "✗ DNS 不通：$error")
                 )
             }
         }
     }
 
     private fun handleReconnectVPN() {
-        logState.add(L10n.tr("Reconnecting...", "正在重新连接..."))
+        appendUiLog(L10n.tr("Reconnecting...", "正在重新连接..."))
         val stopIntent = Intent(this, MyVpnServiceTun2Socks::class.java).apply {
             action = MyVpnServiceTun2Socks.ACTION_STOP
         }
@@ -1453,7 +1335,7 @@ class MainActivity : ComponentActivity(), WifiP2pManager.ConnectionInfoListener 
                     clientUser.value,
                     clientPass.value
                 )
-                logState.add(L10n.tr("Reconnected", "已重新连接"))
+                appendUiLog(L10n.tr("Reconnected", "已重新连接"))
             }
         }
     }
@@ -1626,31 +1508,28 @@ class MainActivity : ComponentActivity(), WifiP2pManager.ConnectionInfoListener 
                 startService(intent)
             }
             isHostRunning.value = true
-            logState.add(L10n.tr("Starting sharing service...", "正在启动分享服务..."))
+            appendUiLog(L10n.tr("Starting sharing service...", "正在启动分享服务..."))
             // beta1.0.53: tell the user which keep-alive channels are armed and
-            // warn about the one thing we cannot fix from inside the app — an
-            // OEM that put us in the restricted standby bucket.
-            logState.add(
+            appendUiLog(
                 L10n.tr(
                     "Keep-alive armed: 2-min watchdog + JobScheduler + boot restore",
                     "保活已启用：2 分钟看门狗 + JobScheduler + 开机恢复"
                 )
             )
             if (isBackgroundRestricted()) {
-                logState.add(
+                appendUiLog(
                     L10n.tr(
                         "Warning: background activity is restricted for LinkHelm. Open App info -> Battery and choose Unrestricted, or the system may still kill sharing.",
                         "警告：LinkHelm 的后台活动被限制。请在「应用信息 → 电池」中选择「无限制」，否则系统仍可能杀掉分享。"
                     )
                 )
             }
-            logState.add(
+            appendUiLog(
                 L10n.tr(
                     "Tip: lock LinkHelm in the recent-apps screen so aggressive battery savers cannot reap it.",
                     "提示：在最近任务列表里锁定 LinkHelm，避免被激进省电策略清理。"
                 )
             )
-            saveServiceState(hostRunning = true)
         }
     }
 
@@ -1659,8 +1538,7 @@ class MainActivity : ComponentActivity(), WifiP2pManager.ConnectionInfoListener 
         startService(intent)
         hostInfoState.value = null
         isHostRunning.value = false
-        logState.add(L10n.tr("Sharing service stopped.", "分享服务已停止。"))
-        saveServiceState(hostRunning = false)
+        appendUiLog(L10n.tr("Sharing service stopped.", "分享服务已停止。"))
     }
 
     private fun handleConnectClient() {
@@ -1700,10 +1578,9 @@ class MainActivity : ComponentActivity(), WifiP2pManager.ConnectionInfoListener 
         val intent = Intent(this, MyVpnServiceTun2Socks::class.java).apply { action = MyVpnServiceTun2Socks.ACTION_STOP }
         startService(intent)
         isClientRunning.value = false
-        logState.add(L10n.tr("Connection stopped.", "连接已停止。"))
+        appendUiLog(L10n.tr("Connection stopped.", "连接已停止。"))
 
         // FIX: Use vpnRunning = false
-        saveServiceState(vpnRunning = false)
     }
 
     private fun startVpnService(ip: String, port: Int, socksUser: String, socksPass: String) {
@@ -1719,7 +1596,7 @@ class MainActivity : ComponentActivity(), WifiP2pManager.ConnectionInfoListener 
             startService(intent)
         }
         isClientRunning.value = true
-        logState.add(L10n.tr("Starting connection...", "连接启动中..."))
+        appendUiLog(L10n.tr("Starting connection...", "连接启动中..."))
         // v1.4.3: auto-runs one UDP live test once the tunnel is ready (result goes to the debug log)
         thread {
             Thread.sleep(6_000)
@@ -1727,7 +1604,6 @@ class MainActivity : ComponentActivity(), WifiP2pManager.ConnectionInfoListener 
         }
 
         // FIX: Use vpnRunning instead of hostRunning
-        saveServiceState(vpnRunning = true)
     }
 
     override fun onConnectionInfoAvailable(info: WifiP2pInfo?) {
@@ -1787,9 +1663,7 @@ class MainActivity : ComponentActivity(), WifiP2pManager.ConnectionInfoListener 
 
     private fun isIgnoringBatteryOptimizations(): Boolean {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            pm.isIgnoringBatteryOptimizations(packageName)
-        } else true
+        return pm.isIgnoringBatteryOptimizations(packageName)  // minSdk 24 > M
     }
 
     private fun requestIgnoreBatteryOptimizations() {
@@ -1822,7 +1696,7 @@ class MainActivity : ComponentActivity(), WifiP2pManager.ConnectionInfoListener 
 
     private val logReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            intent?.getStringExtra("message")?.let { logState.add(it) }
+            intent?.getStringExtra("message")?.let { appendUiLog(it) }
         }
     }
 
@@ -1891,17 +1765,67 @@ class MainActivity : ComponentActivity(), WifiP2pManager.ConnectionInfoListener 
                 }
                 manager.requestConnectionInfo(channel, this)
             } catch (e: SecurityException) {
-                logState.add(L10n.tr("Sync failed: permission denied", "同步失败：权限被拒"))
+                appendUiLog(L10n.tr("Sync failed: permission denied", "同步失败：权限被拒"))
             }
         }
     }
 
-    private fun saveServiceState(hostRunning: Boolean? = null, vpnRunning: Boolean? = null) {
-        val prefs = getSharedPreferences("linkhelm_prefs", Context.MODE_PRIVATE)
-        prefs.edit().apply {
-            hostRunning?.let { putBoolean("host_was_running", it) }
-            vpnRunning?.let { putBoolean("vpn_was_running", it) }
-            apply()
+}
+
+// Shared card chrome: theme surface, 16dp corner, hairline border, optional
+// bold title with a fixed follow-up spacer. Body spacing stays at the call
+// site so each card keeps its exact rhythm.
+@Composable
+private fun SurfaceCard(
+    modifier: Modifier = Modifier,
+    title: String,
+    titleSpacing: androidx.compose.ui.unit.Dp = 8.dp,
+    content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth().then(modifier),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.1f))
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Text(title, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
+            Spacer(modifier = Modifier.height(titleSpacing))
+            content()
+        }
+    }
+}
+
+// Shared tap-to-expand entry row (iPhone guide / connected devices).
+@Composable
+private fun ExpandableRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    expanded: Boolean,
+    onToggle: () -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth().clickable { onToggle() },
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.1f))
+    ) {
+        Row(
+            modifier = Modifier.padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(title, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
+                Text(subtitle, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Icon(
+                if (expanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 }
@@ -1923,9 +1847,7 @@ fun FileTransferCard() {
     // beta1.0.93: save-directory probe result (null = OK / not probed yet)
     var dirProbeMsg by remember { mutableStateOf<String?>(null) }
     val state = FileTransferBus.state
-    // beta1.0.3: show the ACTUAL local IP (dynamic — the Wi-Fi Direct group
     // re-assigns addresses) and the paired-peer set. A transfer is only
-    // possible after mutual IP pairing.
     var localIp by remember { mutableStateOf(FileTransferPairs.localLanIp()) }
     var paired by remember { mutableStateOf(FileTransferPairs.pairedSet()) }
     var pairMsg by remember { mutableStateOf<String?>(null) }
@@ -1945,10 +1867,7 @@ fun FileTransferCard() {
                     Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                 )
             }
-            // beta1.0.93: PROBE the single-folder grant before trusting it —
-            // some OEM pickers hand back a URI the app cannot actually write
             // to; that used to surface only mid-transfer as "FAIL storage".
-            // (create+delete a marker doc: fast, same-thread.)
             val probeErr = probeSaveDir(context.contentResolver, uri)
             if (probeErr != null) {
                 dirSet = false
@@ -1958,10 +1877,7 @@ fun FileTransferCard() {
                 prefs.edit().putString(FileTransferProtocol.PREFS_KEY_DIR, uri.toString()).apply()
                 dirSet = true
                 dirProbeMsg = null
-                // beta1.0.94: sync the singleton DIRECTLY — the 1.0.93 path
-                // went through HostService.restartFileTransferLive(), which is
-                // a NO-OP when sharing is off (liveInstance == null), so the
-                // receiver only started after an app restart.
+                // Sync the process-wide receiver directly (works while sharing is off).
                 runCatching { FileTransferLive.sync(context) }
             }
         }
@@ -1978,244 +1894,219 @@ fun FileTransferCard() {
         }
     }
 
-    Card(
-        modifier = Modifier.fillMaxWidth().padding(16.dp),
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.1f))
+    SurfaceCard(
+        modifier = Modifier.padding(16.dp),
+        title = L10n.tr("File Transfer", "文件传输"),
+        titleSpacing = 4.dp
     ) {
-        Column(modifier = Modifier.padding(16.dp)) {
+        Text(
+            L10n.tr(
+                "Single file up to 30 GB over the Wi-Fi Direct link only — never the phone's internet exit. Independent of sharing; SHA-256 verified.",
+                "单文件最大 30 GB，仅走 Wi-Fi Direct 本地通道，不经手机外网出口；与网络分享互不影响，传输后校验 SHA-256。"
+            ),
+            fontSize = 11.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(modifier = Modifier.height(12.dp))
+
+        OutlinedButton(
+            onClick = { dirLauncher.launch(null) },
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp)
+        ) {
+            Icon(Icons.Default.Folder, null)
+            Spacer(Modifier.width(8.dp))
             Text(
-                L10n.tr("File Transfer", "文件传输"),
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onSurface
+                if (dirSet) L10n.tr("Save directory: set (tap to change)", "接收保存目录：已设置（点击更改）")
+                else L10n.tr("Set the save directory", "设置接收保存目录")
             )
-            Spacer(modifier = Modifier.height(4.dp))
+        }
+        FileTransferLive.lastSyncError?.let { err ->
+            Text(
+                L10n.tr("Receiver error: $err — re-pick the save directory", "接收器错误：$err——请重新选择保存目录"),
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.error
+            )
+        }
+        Text(
+            if (FileTransferLive.isRunning())
+                L10n.tr("Receiver listening on :8765 (works even with sharing off)", "接收器监听中（:8765，分享关闭时也可收）")
+            else
+                L10n.tr("Receiver off — set the save directory to enable", "接收器未运行——设置保存目录后自动开启"),
+            fontSize = 11.sp,
+            color = if (FileTransferLive.isRunning()) Color(0xFF4CAF50)
+                    else MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        if (!dirSet) {
             Text(
                 L10n.tr(
-                    "Single file up to 30 GB over the Wi-Fi Direct link only — never the phone's internet exit. Independent of sharing; SHA-256 verified.",
-                    "单文件最大 30 GB，仅走 Wi-Fi Direct 本地通道，不经手机外网出口；与网络分享互不影响，传输后校验 SHA-256。"
+                    "Set the save directory BEFORE pairing — without it incoming files cannot be stored.",
+                    "请先设置接收保存目录再配对：未设置时将无法保存收到的文件。"
                 ),
                 fontSize = 11.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                color = MaterialTheme.colorScheme.error
             )
-            Spacer(modifier = Modifier.height(12.dp))
-
-            OutlinedButton(
-                onClick = { dirLauncher.launch(null) },
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp)
-            ) {
-                Icon(Icons.Default.Folder, null)
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    if (dirSet) L10n.tr("Save directory: set (tap to change)", "接收保存目录：已设置（点击更改）")
-                    else L10n.tr("Set the save directory", "设置接收保存目录")
-                )
-            }
-            // beta1.0.93: live receiver status — makes it visible that the
-            // phone is receivable even when sharing is OFF (client mode).
-            // beta1.0.95: also surface receiver startup failures (port busy,
-            // bad dir) instead of a silent dead receiver.
-            FileTransferLive.lastSyncError?.let { err ->
-                Text(
-                    L10n.tr("Receiver error: $err — re-pick the save directory", "接收器错误：$err——请重新选择保存目录"),
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.error
-                )
-            }
+        }
+        // beta1.0.93: directory-grant probe failure — show WHY the pick
+        // was rejected so the user can re-pick or grant properly.
+        dirProbeMsg?.let { msg ->
             Text(
-                if (FileTransferLive.isRunning())
-                    L10n.tr("Receiver listening on :8765 (works even with sharing off)", "接收器监听中（:8765，分享关闭时也可收）")
-                else
-                    L10n.tr("Receiver off — set the save directory to enable", "接收器未运行——设置保存目录后自动开启"),
+                L10n.tr("Save directory rejected: $msg", "保存目录不可用：$msg"),
                 fontSize = 11.sp,
-                color = if (FileTransferLive.isRunning()) Color(0xFF4CAF50)
-                        else MaterialTheme.colorScheme.onSurfaceVariant
+                color = MaterialTheme.colorScheme.error
             )
-            if (!dirSet) {
-                Text(
-                    L10n.tr(
-                        "Set the save directory BEFORE pairing — without it incoming files cannot be stored.",
-                        "请先设置接收保存目录再配对：未设置时将无法保存收到的文件。"
-                    ),
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.error
-                )
-            }
-            // beta1.0.93: directory-grant probe failure — show WHY the pick
-            // was rejected so the user can re-pick or grant properly.
-            dirProbeMsg?.let { msg ->
-                Text(
-                    L10n.tr("Save directory rejected: $msg", "保存目录不可用：$msg"),
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.error
-                )
-            }
+        }
 
-            Spacer(modifier = Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(8.dp))
 
-            // beta1.0.3: local address — the ACTUAL IP obtained on the
-            // Wi-Fi Direct link (host is usually 192.168.49.1, clients get
-            // their own lease); it changes when the group is rebuilt, so it
-            // is re-read on every recomposition of this card.
-            // beta1.0.58: a refresh button re-reads it on demand — after the
-            // group is rebuilt the old lease is gone and the peer needs the
-            // new address (e.g. 192.168.49.4).
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    L10n.tr(
-                        "This device address (shown on the other device): ${localIp.ifEmpty { "detecting..." }}",
-                        "本机地址（填到另一台设备）：${localIp.ifEmpty { "检测中…" }}"
-                    ),
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.weight(1f)
-                )
-                IconButton(onClick = { localIp = FileTransferPairs.localLanIp() }) {
-                    Icon(
-                        Icons.Default.Refresh,
-                        contentDescription = L10n.tr(
-                            "Refresh the local address",
-                            "刷新本机地址"
-                        )
-                    )
-                }
-            }
+        Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
                 L10n.tr(
-                    "The IP changes when the Wi-Fi Direct group is rebuilt — always follow the currently displayed value.",
-                    "IP 随 Wi-Fi Direct 组重建而变化，请以当前显示为准。"
+                    "This device address (shown on the other device): ${localIp.ifEmpty { "detecting..." }}",
+                    "本机地址（填到另一台设备）：${localIp.ifEmpty { "检测中…" }}"
                 ),
-                fontSize = 11.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.weight(1f)
             )
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            OutlinedTextField(
-                value = targetIp,
-                onValueChange = {
-                    targetIp = it
-                    pairMsg = null
-                },
-                label = { Text(L10n.tr("Peer address (the actual IP shown on the other device / host)", "对方地址（另一台设备或主机显示的实际 IP）")) },
-                modifier = Modifier.fillMaxWidth(),
-                singleLine = true,
-                shape = RoundedCornerShape(12.dp)
-            )
-
-            Spacer(modifier = Modifier.height(6.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = {
-                    val ip = targetIp.trim()
-                    if (ip.isEmpty()) {
-                        pairMsg = "请先填写对方地址"
-                        return@TextButton
-                    }
-                    // beta1.0.58: the save directory must exist before pairing —
-                    // a transfer without it cannot be stored on this device.
-                    if (!dirSet) {
-                        pairMsg = "请先设置接收保存目录（点击上方按钮），再与对方配对"
-                        return@TextButton
-                    }
-                    pairing = true
-                    pairMsg = null
-                    val user = prefs.getString("socks_user", ProxyServer.DEFAULT_SOCKS_USER)
-                        ?: ProxyServer.DEFAULT_SOCKS_USER
-                    val pass = prefs.getString("socks_pass", ProxyServer.DEFAULT_SOCKS_PASS)
-                        ?: ProxyServer.DEFAULT_SOCKS_PASS
-                    thread(name = "FT-Pair", isDaemon = true) {
-                        val err = FileTransferClient.pair(ip, user, pass)
-                        // beta1.0.96 DISPLAY FIX: the PC acts as a client only —
-                        // it pairs INTO this phone (the incoming PAIR stores the
-                        // PC's IP here), so PC→phone transfers already work while
-                        // this phone's own reverse pair to the PC's :8765 is
-                        // refused (the PC runs no listener). That refusal is NOT
-                        // a pairing failure: if the peer is already in our paired
-                        // set, mutual pairing is complete — show success.
-                        pairMsg = if (err != null && FileTransferPairs.isPaired(peerHost))
-                            "已与 $peerHost 完成配对（对方已主动配对本机，可直接传输）"
-                        else err ?: "已与 $peerHost 完成配对"
-                        pairing = false
-                        localIp = FileTransferPairs.localLanIp()
-                        paired = FileTransferPairs.pairedSet()
-                    }
-                }) {
-                    Text(
-                        if (pairing) L10n.tr("Pairing...", "配对中…")
-                        else if (isTargetPaired) L10n.tr("Re-pair", "重新配对")
-                        else L10n.tr("Pair with this address", "与该地址配对")
+            IconButton(onClick = { localIp = FileTransferPairs.localLanIp() }) {
+                Icon(
+                    Icons.Default.Refresh,
+                    contentDescription = L10n.tr(
+                        "Refresh the local address",
+                        "刷新本机地址"
                     )
-                }
-                if (isTargetPaired) {
-                    Text(
-                        L10n.tr("Paired", "✓ 已配对"),
-                        fontSize = 12.sp,
-                        color = Color(0xFF4CAF50)
-                    )
-                }
-            }
-            pairMsg?.let { msg ->
-                Text(
-                    msg,
-                    fontSize = 11.sp,
-                    color = if (msg.startsWith("已与")) Color(0xFF4CAF50) else MaterialTheme.colorScheme.error
-                )
-            }
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            Button(
-                onClick = { fileLauncher.launch(arrayOf("*/*")) },
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp),
-                enabled = isTargetPaired && !state.active
-            ) {
-                Icon(Icons.Default.Send, null)
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    if (isTargetPaired) L10n.tr("Send a file to the peer", "发送文件到对方")
-                    else L10n.tr("Pair first to send files", "配对后才能发送文件")
-                )
-            }
-
-            if (state.active) {
-                Spacer(modifier = Modifier.height(12.dp))
-                Text(
-                    L10n.tr(
-                        "${if (state.direction == "send") "Sending" else "Receiving"}: ${state.fileName} (${state.status})",
-                        "${if (state.direction == "send") "正在发送" else "正在接收"}：${state.fileName}（${state.status}）"
-                    ),
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Spacer(modifier = Modifier.height(6.dp))
-                LinearProgressIndicator(
-                    progress = {
-                        if (state.totalBytes > 0) {
-                            (state.doneBytes.toFloat() / state.totalBytes).coerceIn(0f, 1f)
-                        } else 0f
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    "${state.doneBytes / 1024 / 1024} MB / ${state.totalBytes / 1024 / 1024} MB",
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                TextButton(onClick = { FileTransferClient.cancel() }) {
-                    Text(L10n.tr("Cancel transfer", "取消传输"))
-                }
-            } else if (state.error != null) {
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    L10n.tr("Last transfer: ${state.error}", "上次传输：${state.error}"),
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.error
                 )
             }
         }
+        Text(
+            L10n.tr(
+                "The IP changes when the Wi-Fi Direct group is rebuilt — always follow the currently displayed value.",
+                "IP 随 Wi-Fi Direct 组重建而变化，请以当前显示为准。"
+            ),
+            fontSize = 11.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        OutlinedTextField(
+            value = targetIp,
+            onValueChange = {
+                targetIp = it
+                pairMsg = null
+            },
+            label = { Text(L10n.tr("Peer address (the actual IP shown on the other device / host)", "对方地址（另一台设备或主机显示的实际 IP）")) },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+            shape = RoundedCornerShape(12.dp)
+        )
+
+        Spacer(modifier = Modifier.height(6.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = {
+                val ip = targetIp.trim()
+                if (ip.isEmpty()) {
+                    pairMsg = "请先填写对方地址"
+                    return@TextButton
+                }
+                // beta1.0.58: the save directory must exist before pairing —
+                // a transfer without it cannot be stored on this device.
+                if (!dirSet) {
+                    pairMsg = "请先设置接收保存目录（点击上方按钮），再与对方配对"
+                    return@TextButton
+                }
+                pairing = true
+                pairMsg = null
+                val user = prefs.getString("socks_user", ProxyServer.DEFAULT_SOCKS_USER)
+                    ?: ProxyServer.DEFAULT_SOCKS_USER
+                val pass = prefs.getString("socks_pass", ProxyServer.DEFAULT_SOCKS_PASS)
+                    ?: ProxyServer.DEFAULT_SOCKS_PASS
+                thread(name = "FT-Pair", isDaemon = true) {
+                    val err = FileTransferClient.pair(ip, user, pass)
+                    // beta1.0.96 DISPLAY FIX: the PC acts as a client only —
+                    pairMsg = if (err != null && FileTransferPairs.isPaired(peerHost))
+                        "已与 $peerHost 完成配对（对方已主动配对本机，可直接传输）"
+                    else err ?: "已与 $peerHost 完成配对"
+                    pairing = false
+                    localIp = FileTransferPairs.localLanIp()
+                    paired = FileTransferPairs.pairedSet()
+                }
+            }) {
+                Text(
+                    if (pairing) L10n.tr("Pairing...", "配对中…")
+                    else if (isTargetPaired) L10n.tr("Re-pair", "重新配对")
+                    else L10n.tr("Pair with this address", "与该地址配对")
+                )
+            }
+            if (isTargetPaired) {
+                Text(
+                    L10n.tr("Paired", "✓ 已配对"),
+                    fontSize = 12.sp,
+                    color = Color(0xFF4CAF50)
+                )
+            }
+        }
+        pairMsg?.let { msg ->
+            Text(
+                msg,
+                fontSize = 11.sp,
+                color = if (msg.startsWith("已与")) Color(0xFF4CAF50) else MaterialTheme.colorScheme.error
+            )
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Button(
+            onClick = { fileLauncher.launch(arrayOf("*/*")) },
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+            enabled = isTargetPaired && !state.active
+        ) {
+            Icon(Icons.Default.Send, null)
+            Spacer(Modifier.width(8.dp))
+            Text(
+                if (isTargetPaired) L10n.tr("Send a file to the peer", "发送文件到对方")
+                else L10n.tr("Pair first to send files", "配对后才能发送文件")
+            )
+        }
+
+        if (state.active) {
+            Spacer(modifier = Modifier.height(12.dp))
+            Text(
+                L10n.tr(
+                    "${if (state.direction == "send") "Sending" else "Receiving"}: ${state.fileName} (${state.status})",
+                    "${if (state.direction == "send") "正在发送" else "正在接收"}：${state.fileName}（${state.status}）"
+                ),
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            LinearProgressIndicator(
+                progress = {
+                    if (state.totalBytes > 0) {
+                        (state.doneBytes.toFloat() / state.totalBytes).coerceIn(0f, 1f)
+                    } else 0f
+                },
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                "${state.doneBytes / 1024 / 1024} MB / ${state.totalBytes / 1024 / 1024} MB",
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            TextButton(onClick = { FileTransferClient.cancel() }) {
+                Text(L10n.tr("Cancel transfer", "取消传输"))
+            }
+        } else if (state.error != null) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                L10n.tr("Last transfer: ${state.error}", "上次传输：${state.error}"),
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.error
+            )
+        }
     }
+
 }

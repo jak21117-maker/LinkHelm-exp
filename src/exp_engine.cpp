@@ -7,11 +7,11 @@
 //   - no global lock held across the UDP ASSOCIATE handshake
 //   - relay endpoint validation on every UDP reply
 //   - fail-CLOSED: a packet we cannot proxy is dropped, never reinjected
-//     unproxied (beta0.1.3+; fail-open caused the egress-IP flapping).
 // WinDivert itself is loaded dynamically (LoadLibrary) — no import lib.
 #include "exp_engine.h"
 
 #include "exp_socks5.h"
+#include "net_control.h"
 
 // NOTE: all libstdc++ headers MUST come before the Windows/SAL headers —
 // sal.h `#define __out` (and friends) poisons STL internals otherwise.
@@ -44,7 +44,6 @@
 #ifndef SIO_KEEPALIVE_VALS
 #define SIO_KEEPALIVE_VALS _WSAIOW(IOC_VENDOR, 4)
 #endif
-// beta0.2.3: same MinGW-sysroot caveat as SIO_KEEPALIVE_VALS. Disabling
 // this behaviour stops Windows from converting an ICMP port-unreachable
 // for an earlier UDP reply into WSAECONNRESET on the next recvfrom.
 #ifndef SIO_UDP_CONNRESET
@@ -57,6 +56,26 @@ struct TcpKeepaliveVals {
 };
 
 namespace linkhelm {
+
+std::string ToUtf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(),
+                                nullptr, 0, nullptr, nullptr);
+    std::string out((size_t)n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), out.data(), n,
+                        nullptr, nullptr);
+    return out;
+}
+
+std::wstring FromUtf8(const std::string& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(),
+                                nullptr, 0);
+    std::wstring out((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), out.data(), n);
+    return out;
+}
+
 
 namespace {
 
@@ -121,25 +140,6 @@ bool LoadWinDivert(WD* wd, std::wstring* err) {
 }
 
 // ----------------------------------------------------------------- helpers
-std::string ToUtf8(const std::wstring& w) {
-    if (w.empty()) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(),
-                                nullptr, 0, nullptr, nullptr);
-    std::string out((size_t)n, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), out.data(), n,
-                        nullptr, nullptr);
-    return out;
-}
-
-std::wstring FromUtf8(const std::string& s) {
-    if (s.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(),
-                                nullptr, 0);
-    std::wstring out((size_t)n, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), out.data(), n);
-    return out;
-}
-
 uint32_t IpToNet(const std::string& ip) {  // network order
     uint32_t v = 0;
     inet_pton(AF_INET, ip.c_str(), &v);
@@ -157,7 +157,6 @@ bool IsBypassDst(uint32_t dst_net) {
     return false;
 }
 
-// ------------------------- beta0.4.1: anti-cheat direct bypass -------------
 // Protected/anti-cheat services must NEVER be routed through the phone
 // SOCKS5 plane: doing so trips integrity checks, hardware/account bans and
 // can break the anti-cheat handshake entirely. Their packets are reinjected
@@ -189,12 +188,10 @@ const wchar_t* kBuiltinNames[] = {
     L"npkcrypt.exe", L"npkcmsvc.exe", L"npclient.exe", L"npgg.exe",
     // Tencent TenProtect / TP
     L"tenprotect.exe", L"tphelper.exe", L"tpservice.exe", L"qqprotect.exe",
-    // beta0.4.5: Steam++ / Steam are NOT on the direct-bypass list. This PC's
     // only egress is the phone SOCKS5 relay (the native route has no Internet),
     // so forcing these processes DIRECT leaves them offline. Steam++'s loopback
     // proxy (127.0.0.1:<port>) is handled by Steam++ itself; its upstream MUST
     // be captured by WinDivert and carried over the phone SOCKS5 plane. The
-    // beta0.4.4 Steam++ direct entries were reverted for this reason.
 };
 
 struct NameCache {
@@ -389,6 +386,19 @@ std::vector<uint8_t> MakeEmptyDnsReply(const uint8_t* q, size_t n) {
     return r;
 }
 
+// Build a SERVFAIL (RCODE=2) response echoing the query's ID and question
+// section — used when the DNS worker queue is full so the app's resolver
+// gets an explainable failure instead of silence.
+static std::vector<uint8_t> MakeDnsErrorResponse(const uint8_t* q, size_t n,
+                                                 uint8_t rcode) {
+    if (q == nullptr || n < 12) return {};
+    std::vector<uint8_t> r(q, q + n);
+    r[2] = (uint8_t)((r[2] & 0x7F) | 0x80);   // QR=1, keep RD
+    r[3] = (uint8_t)((r[3] & 0xF0) | (rcode & 0x0F));
+    r[6] = r[7] = r[8] = r[9] = 0;            // AN/NS/AR counts = 0
+    return r;
+}
+
 // -------------------------------------------------------------------- NAT
 // Key semantics (mirrors wfp-divert's proven scheme):
 //   outbound app packet  : key = {dst_ip, src_port}   -> entry{orig dst}
@@ -414,7 +424,6 @@ struct NatEntry {
     uint32_t if_idx = 0;
     uint32_t sub_if_idx = 0;
     uint64_t flow_id = 0;       // stable trace id for structured logs
-    // beta0.1.8 (report §07): the TCP initial sequence number of the SYN
     // that created this mapping. A retransmitted SYN carries the SAME ISN;
     // a NEW connection that reuses the ephemeral port carries a different
     // one. That is the only reliable way to tell "the same connection
@@ -432,9 +441,7 @@ struct NatEntry {
     bool retired = false;
 };
 
-// Plan §6: pure, driver-free predicate. Two different local source addresses
 // (or two different destination ports) sharing {dst_ip, src_port} must NEVER
-// reuse one NAT entry — that would splice two unrelated TCP flows together.
 inline bool NatEntryClashes(const NatEntry& e, uint32_t app_ip_net,
                             uint16_t orig_dst_port_host) {
     return e.app_ip != app_ip_net ||
@@ -442,32 +449,35 @@ inline bool NatEntryClashes(const NatEntry& e, uint32_t app_ip_net,
 }
 
 // Plan §4.5: UDP:443 is not only browser QUIC; some games use it too. It is
-// no longer hard-dropped — it goes through UDP ASSOCIATE like every other
 // datagram (fail-closed if the phone cannot relay it). Named predicate keeps
-// the policy explicit and unit-testable.
 inline bool IsQuicPort(uint16_t port_host) { return port_host == 443; }
 
-// -------------------------------------------------------------- TCP session
-// Termination reason codes for one pump direction. The field log's
-// "↑300B ↓26B 5s [应用侧先关闭]" did not say WHY the app closed, so we
-// could not tell a local relay failure from a remote server verdict.
-enum CloseReason : int {
-    kCloseNone = 0,
-    kCloseEof = 1,          // recv()==0, clean FIN
-    kCloseReset = 2,        // WSAECONNRESET 10054
-    kCloseSockErr = 3,      // other recv() SOCKET_ERROR
-    kCloseSendFail = 4,     // send() failed on the other leg
-};
+// ---------------------------------------------------- internal relay dispatch
+// One admission/lifetime mechanism for every task the engine launches (TCP
+// session, DNS query, UDP ASSOCIATE+recv). The check-and-increment is a
+// single CAS and the budget slot is taken BEFORE the worker thread exists,
+// so Stop() can never observe a zero budget while tasks are pending/running.
+// Each path releases its slot exactly once on its single exit path
+// (SessionFinalize / worker fetch_sub) — no second release site allowed.
+namespace relay {
 
-const wchar_t* CloseReasonName(int r) {
-    switch (r) {
-        case kCloseEof: return L"recv EOF (peer FIN)";
-        case kCloseReset: return L"recv WSAECONNRESET 10054 (connection reset)";
-        case kCloseSendFail: return L"send failed (relay write error)";
-        case kCloseSockErr: return L"recv SOCKET_ERROR (other code)";
-        default: return L"abnormal end";
+constexpr int kTcpSessionCap = 400;      // unchanged from v0.5.0
+constexpr int kDnsWorkerCap = 64;        // concurrent DNS exchanges
+constexpr int kRelayBudgetUnbounded = 1 << 30;  // no cap today (UDP)
+
+inline bool TryAcquireBudget(std::atomic<int>& budget, int limit) {
+    int cur = budget.load(std::memory_order_relaxed);
+    for (;;) {
+        if (cur >= limit) return false;
+        if (budget.compare_exchange_weak(cur, cur + 1,
+                std::memory_order_acq_rel, std::memory_order_relaxed))
+            return true;
     }
 }
+
+}  // namespace relay
+
+// -------------------------------------------------------------- TCP session
 
 // Defined with the socket helpers below; declared here so CloseOnce() can
 // emit an RST on a failed proxy handshake (ProxyBridge pb_relay.c:686).
@@ -478,35 +488,19 @@ struct TcpSession {
     // close, and exactly one of them must win (see CloseOnce).
     std::atomic<SOCKET> client{INVALID_SOCKET};  // accepted (reflected) socket
     std::atomic<SOCKET> remote{INVALID_SOCKET};  // SOCKS5 socket to the phone
-    std::atomic<int>* budget = nullptr;
     std::atomic<bool> finalized{false};
     std::atomic<uint64_t> up{0};     // app -> phone bytes
     std::atomic<uint64_t> down{0};   // phone -> app bytes
-    // Which side closed first. -1 = still open, 0 = app, 1 = phone.
-    std::atomic<int> first_eof{-1};
-    // beta0.2.3: the NAT mapping's owner. ExpireLoop must never erase a
     // mapping whose relay session is still alive (ProxyBridge pb_conntrack
     // keeps conntrack entries for the lifetime of the CONNECTION, not a
     // fixed idle clock). Set by AcceptLoop at accept time.
     uint64_t flow_id = 0;
-    void NoteEof(int who) {
-        int expected = -1;
-        first_eof.compare_exchange_strong(expected, who);
-    }
-
-    // Per-direction close evidence (index 0 = APP->PHONE, 1 = PHONE->APP).
-    std::atomic<int> close_reason[2]{{kCloseNone}, {kCloseNone}};
-    std::atomic<int> close_err[2]{{0}, {0}};
-    std::atomic<uint64_t> close_ms[2]{{0}, {0}};
-    // Written once before the pumps start, read only after both join.
-    std::chrono::steady_clock::time_point start;
 
     // ProxyBridge pb_relay.c:686 — when the proxy handshake fails, an
     // immediate RST tells the app to retry instead of idling for its own
     // timeout. Only the app-facing leg is reset; the phone leg closes normally.
     std::atomic<bool> want_reset{false};
 
-    // Single owner of the close. beta0.1.3's CONNECT-failure branch closed
     // the accepted socket and returned WITHOUT deregistering, so the session
     // stayed in tcp_reg.live holding a dead handle; Stop() then closed it a
     // second time — by which point Windows may have recycled the number for
@@ -527,14 +521,7 @@ struct TcpSession {
 };
 
 // One direction of a session. A clean EOF (peer FIN) propagates a HALF-close
-// (shutdown SD_SEND on the other side) instead of killing both directions —
 // a server that closes its upload side while still downloading must keep
-// flowing (plan §07: 半关闭不得被误当作立即清理).
-//
-// NOTE: no SO_RCVTIMEO override here. beta0.1.6 set 1000ms on the src socket,
-// which silently re-applied a timeout that ConfigureRelaySocket() had just
-// cleared for the data phase (ProxyBridge pb_relay.c:704-709). Blocking recv
-// is correct: Stop() closes both sockets, which unblocks it.
 void Pump(TcpSession* s, int from) {
     SOCKET a = s->client.load();
     SOCKET b = s->remote.load();
@@ -549,8 +536,6 @@ void Pump(TcpSession* s, int from) {
     // (field symptom: tiny ↓byte counts while connections stay open).
     // thread_local keeps 128 KB out of the thread stack.
     static thread_local char buf[131072];
-    int reason = kCloseNone;
-    int wsaerr = 0;
     for (;;) {
         // Termination relies purely on socket closure (Stop closes both
         // ends) — detached pumps never touch Impl members, so they cannot
@@ -562,38 +547,24 @@ void Pump(TcpSession* s, int from) {
             bool broken = false;
             while (sent < n) {
                 int r = send(dst, buf + sent, n - sent, 0);
-                if (r <= 0) { broken = true; wsaerr = WSAGetLastError(); break; }
+                if (r <= 0) { broken = true; break; }
                 sent += r;
             }
             if (broken) {
                 // hard failure in this direction: tear down BOTH ends so
                 // the sibling pump unblocks immediately
-                reason = kCloseSendFail;
                 s->CloseOnce();
                 break;
             }
-        } else {
-            int e = WSAGetLastError();
-            if (e == WSAETIMEDOUT || e == WSAEWOULDBLOCK) continue;
-            // from==0 reads the app socket, from==1 reads the phone socket
-            s->NoteEof(from == 0 ? 0 : 1);
-            wsaerr = e;
-            if (n == 0) {
-                reason = kCloseEof;
-                shutdown(dst, SD_SEND);  // clean EOF: half-close only
-            } else if (e == WSAECONNRESET) {
-                reason = kCloseReset;
-            } else {
-                reason = kCloseSockErr;
-            }
+        } else if (n == 0) {
+            shutdown(dst, SD_SEND);  // clean EOF: half-close only
             break;
+        } else {
+            int e = WSAGetLastError();  // only meaningful after a real error
+            if (e == WSAETIMEDOUT || e == WSAEWOULDBLOCK) continue;
+            break;  // hard failure: CloseOnce / Stop unwinds the other leg
         }
     }
-    s->close_reason[from].store(reason);
-    s->close_err[from].store(wsaerr);
-    s->close_ms[from].store(static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - s->start).count()));
 }
 
 struct TcpRegistry {
@@ -601,21 +572,6 @@ struct TcpRegistry {
     std::vector<std::shared_ptr<TcpSession>> live;
 };
 
-// Concurrency control, REMOVED in beta0.2.0 (ProxyBridge architecture).
-//
-// The admission gate was an exp invention; neither ProxyBridge
-// (pb_relay.c connection_handler) nor wfp-divert (TcpProxyWorker) queues
-// or caps proxy handshakes. Every accepted flow gets a thread that does
-// ONE blocking SOCKS5 CONNECT with a 4s control-plane timeout; on failure
-// the app socket is RST immediately (ProxyBridge reset_close) so the
-// application retries on its own schedule instead of sitting in a local
-// queue. The field logs told this story three times: 0.1.6 (queue wait
-// reported as phone latency), 0.1.7 (cap collapse -> 8s queue wall -> 95
-// cancellations), 0.1.8/0.1.9 (phone-side serialisation at cap 8). The
-// gate itself was the bug; the phone queues naturally when overloaded.
-//
-// Aggregate counters (plan §5.3: 会话闭环证据). Shared via shared_ptr so
-// detached workers can still account their last bytes safely during Stop.
 struct EngineStats {
     std::atomic<uint64_t> bytes_up{0};
     std::atomic<uint64_t> bytes_down{0};
@@ -626,38 +582,22 @@ struct EngineStats {
     std::atomic<uint64_t> udp_drop{0};   // fail-closed drops (QUIC etc.)
     std::atomic<uint64_t> ipv6_drop{0};  // IPv6 egress denied (no IPv6 SOCKS5)
     std::atomic<uint64_t> blocked{0};    // deliberately dropped, never leaked
-    // Proof of full capture: ANY packet we neither proxied nor deliberately
-    // exempted (LAN) increments this. It must stay 0 — a non-zero value is
-    // exactly the "not really a proxy / egress IP flapping" symptom.
+    // Proof of full capture: anything neither proxied nor deliberately
+    // exempted (LAN) increments this; it must stay 0.
     std::atomic<uint64_t> leak{0};
 
-    // ---- F02/F05 observability. "Captured" is NOT "forwarded": every
-    // injection is now verified, so these counters distinguish the two.
+    // F02/F05 observability: "captured" is not "forwarded".
     std::atomic<uint64_t> recv_ok{0};
     std::atomic<uint64_t> recv_err{0};
-    std::atomic<uint64_t> inject_attempt{0};
     std::atomic<uint64_t> inject_ok{0};
     std::atomic<uint64_t> inject_fail{0};
-    // beta0.2.0: gate counters (gate_timeout / gate_engine_stop) are GONE
-    // with the gate — ProxyBridge has no local queue to cancel from.
-    // beta0.2.1: ONE bounded retry for transient CONNECT failures (phone
-    // did not answer in the window). Field beta0.2.0: 21 failures, all
-    // CONNECT_REPLY_MISSING at ~4000ms, while successes reached p95 3123ms
-    // — the phone was still working, just slower than the old 4s cutoff.
-    std::atomic<uint64_t> connect_retry{0};
-    std::atomic<uint64_t> connect_retry_ok{0};
-    // beta0.2.1 DNS positive cache + serve-stale (see DnsCache).
     std::atomic<uint64_t> dns_cache_hit{0};
-    std::atomic<uint64_t> dns_stale_served{0};
-    // beta0.1.5: prove UDP is actually taken over. The old stats were all
-    // zero because every UDP datagram that reached the LAN-bypass branch
-    // was silently reinjected and counted nowhere.
+    std::atomic<uint64_t> dns_admit_reject{0};
     std::atomic<uint64_t> udp_capture{0};    // all UDP packets captured
     std::atomic<uint64_t> udp_lan_pass{0};   // LAN/multicast, intentionally not proxied
     std::atomic<uint64_t> udp_proxy{0};      // handed to SOCKS5 UDP ASSOCIATE
-    // Independent, OUTSIDE-the-engine evidence of full TCP takeover. The
-    // engine's own leak==0 only counts packets it saw; it cannot prove a
-    // packet it never captured. This audit enumerates the OS TCP table.
+    // Outside-the-engine evidence of full TCP takeover (OS TCP table audit):
+    // leak==0 only counts packets the engine saw.
     std::atomic<uint64_t> audit_total{0};
     std::atomic<uint64_t> audit_managed{0};
     std::atomic<uint64_t> audit_unmanaged{0};
@@ -665,76 +605,64 @@ struct EngineStats {
     std::atomic<uint64_t> udp_assoc_fail{0};
     std::atomic<uint64_t> udp_sent{0};
     std::atomic<uint64_t> udp_reply{0};
-    // beta0.1.6: a single malformed relay datagram used to kill the whole
-    // receive thread. These make the "UDP silently dies" symptom observable.
+    // A malformed relay datagram must never end the receive thread.
     std::atomic<uint64_t> udp_reply_bad{0};   // skipped datagrams (thread lives)
     std::atomic<uint64_t> udp_assoc_dead{0};  // control conn died -> rebuilt
-    // TCP handshake latency distribution: proves whether the phone is the
-    // bottleneck (p95 in seconds) or the local reflection path is.
-    std::mutex connect_ms_mtx;
-    std::vector<int> connect_ms;
-    std::atomic<uint64_t> tcp_zero_close{0};  // connected, 0 bytes, closed
-    std::atomic<uint64_t> tcp_eof_remote{0};  // phone side closed first
-    std::atomic<uint64_t> tcp_eof_app{0};     // app side closed first
-    // beta0.3.0: separates a normal HTTP short-lived close from a request
-    // that went unanswered. Field beta0.2.3: 942 "app-closed", but only 199
-    // had up>=300B / down<100B (target silent); the rest completed normally.
-    std::atomic<uint64_t> tcp_silent_target{0};
-    // Plan §6: the {dst_ip, src_port} NAT key can collide when two local
-    // addresses (or two destination ports) reuse the same source port.
-    // Count and REFUSE rather than silently splicing two flows together.
+    // Rolling dial-latency window (512): p50/p95 track the current period.
+    mutable std::mutex dial_mtx;
+    std::vector<int> dial_samples;
+    size_t dial_next = 0;
+    static constexpr size_t kDialWindow = 512;
+    void AddDial(int ms) {
+        std::lock_guard<std::mutex> lk(dial_mtx);
+        if (dial_samples.size() < kDialWindow) dial_samples.push_back(ms);
+        else { dial_samples[dial_next] = ms; dial_next = (dial_next + 1) % kDialWindow; }
+    }
+    std::vector<int> CopyDial() const {
+        std::lock_guard<std::mutex> lk(dial_mtx);
+        return dial_samples;  // sort outside the lock
+    }
+    // Cancelled/admission-refused flows never enter the failure denominator.
+    std::atomic<uint64_t> dial_cancel{0};
+    std::atomic<uint64_t> dial_reject{0};
+    std::atomic<uint64_t> fail_timeout{0};
+    std::atomic<uint64_t> fail_eof{0};
+    std::atomic<uint64_t> fail_rejected{0};
+    std::atomic<uint64_t> fail_protocol{0};
+    std::atomic<uint64_t> fail_io{0};
+    // v0.6.0: target-side failures are NOT link failures. A single slow
+    // destination must never inflate the phone/link outage counters.
+    std::atomic<uint64_t> fail_upstream_timeout{0};
+    std::atomic<uint64_t> fail_upstream_refused{0};
+    std::atomic<uint64_t> fail_upstream_unreachable{0};
+    std::atomic<uint64_t> fail_upstream_general{0};
+    std::atomic<uint64_t> fail_auth{0};
     std::atomic<uint64_t> nat_collision{0};
-    // Plan §6: a pooled SOCKS5 TCP link may have been closed by the peer.
-    // The first reuse then fails; we redial once and retry the query.
+    // A pooled SOCKS5 link closed by the peer: first reuse fails, one redial.
     std::atomic<uint64_t> dns_pool_reuse_fail{0};
     std::atomic<uint64_t> dns_pool_redial_ok{0};
-    // beta0.2.3: the loopback DNS receive thread used to DIE on
-    // WSAECONNRESET (10054): Windows reports an ICMP port-unreachable for
-    // an EARLIER reply (client port vanished) on the NEXT recvfrom, so the
-    // loop exited while port 53 stayed bound — every resolution on the
-    // machine then timed out until restart. These counters make that
-    // failure mode observable; the loop itself now survives it.
-    std::atomic<uint64_t> dns_loop_reset{0};   // 10054/10060 tolerated
-    std::atomic<uint64_t> dns_loop_fatal{0};   // loop exited, err logged
-    // beta0.2.3: WHERE the upstream leg failed — phone CONNECT / send /
-    // recv. DNS 失败 alone could not distinguish a dead phone link from a
-    // resolver that answered slowly.
     std::atomic<uint64_t> dns_up_connect_fail{0};
     std::atomic<uint64_t> dns_up_send_fail{0};
     std::atomic<uint64_t> dns_up_recv_fail{0};
-    // Plan §4.5: UDP:443 is NOT unconditionally dropped any more; it is
-    // offered to UDP ASSOCIATE like any other datagram. Count what happens
-    // so a game's QUIC traffic is observable instead of vanishing silently.
+    std::atomic<uint64_t> dns_up_proto_fail{0};
     std::atomic<uint64_t> udp443_seen{0};
 
-    // ProxyBridge conntrack: stale per-port state must die on a fresh SYN,
-    // and FIN/RST must retire a mapping immediately. Retransmitted SYNs are
-    // dropped instead of reflected twice (Tqk HoldSynForReconcile).
-    std::atomic<uint64_t> syn_dup_drop{0};
+    // Conntrack: fresh SYN kills stale per-port state, FIN/RST retires it,
+    // retransmitted SYNs are dropped (never reflected twice).
     std::atomic<uint64_t> nat_syn_reset{0};
-    // beta0.1.8 (§07): SYN retransmissions (same ISN) now KEEP the mapping
-    // instead of replacing it. Counted so the field log can prove the
-    // mapping generation is stable across retransmissions.
     std::atomic<uint64_t> nat_syn_retransmit{0};
     std::atomic<uint64_t> nat_fin_retire{0};
-    // beta0.2.3: listener packets whose mapping vanished — dropped instead
-    // of being injected to the real server (was a direct-egress leak).
     std::atomic<uint64_t> nat_orphan_drop{0};
     // ProxyBridge is_proxy_server_endpoint / is_proxy_udp_endpoint: the
     // relay's OWN traffic must never re-enter the redirector.
     std::atomic<uint64_t> endpoint_bypass{0};
-    // beta0.4.1: packets deliberately passed straight through (native route)
     // because their owning process is on the anti-cheat direct denylist.
     std::atomic<uint64_t> anticheat_direct_packets{0};
     std::atomic<uint64_t> anticheat_direct_flows{0};
-    // UDP reply injection is the half of the loop the field log never
-    // proved. Split it out of the global inject counters.
+    // UDP reply injection, split out of the global inject counters.
     std::atomic<uint64_t> udp_inject_ok{0};
     std::atomic<uint64_t> udp_inject_fail{0};
     // Close-reason census: which side actually terminated the flow.
-    std::atomic<uint64_t> close_rst_app{0};
-    std::atomic<uint64_t> close_rst_remote{0};
-    std::atomic<uint64_t> close_send_fail{0};
 };
 
 std::wstring HUMAN_BYTES(uint64_t b) {
@@ -748,18 +676,22 @@ std::wstring HUMAN_BYTES(uint64_t b) {
     return buf;
 }
 
-// ---------------------------------------------------------------------------
-// Reference: InterceptSuite/ProxyBridge Windows/src/pb_util.c:88-92
-// (configure_tcp_socket) and pb_relay.c:640-649, 704-718; TqkLibrary
-// TcpRelayServer.cs:105 `client.NoDelay = true` and
-// RedirectedTcpConnection.cs:75 `new TcpClient { NoDelay = true }`.
-//
-// Both mature redirectors disable Nagle on BOTH legs of the relay. Without it
-// a game's small writes sit behind a delayed-ACK for up to hundreds of ms;
-// with the phone's cellular RTT that becomes multi-second stalls. ProxyBridge
-// also clears the handshake timeouts before the data phase — our SOCKS5
-// socket kept SO_SNDTIMEO=6s forever, so a slow send() tore the whole
-// session down via CloseOnce (the "↑300B ↓26B 5s" rows in the field log).
+// Field descriptor for the low-frequency diagnostics lines (periodic stats
+// and the Stop summary). The label carries its own separator so the original
+// wording is preserved verbatim; each atomic is loaded exactly once. Fixed
+// arrays only — no map/std::function — and NEVER used in the capture path.
+struct StatField {
+    const wchar_t* label;
+    std::atomic<uint64_t> EngineStats::* value;
+};
+static std::wstring AppendFields(std::wstring line, const EngineStats& s,
+                                 const StatField* fs, size_t n) {
+    for (size_t i = 0; i < n; ++i)
+        line += std::wstring(fs[i].label) +
+                std::to_wstring((s.*fs[i].value).load());
+    return line;
+}
+
 void ConfigureRelaySocket(SOCKET s, bool data_phase) {
     if (s == INVALID_SOCKET) return;
     int one = 1;
@@ -808,7 +740,6 @@ void ResetClose(SOCKET& s) {
 }
 
 // ---------------------------------------------------------------------------
-// Optional, file-based policy switches. Defaults reproduce beta0.1.6 exactly,
 // so adding the file can only CHANGE behaviour the tester explicitly asks for.
 // Reference: the architecture review's "每项保留可回退的开关" requirement.
 struct ExpPolicy {
@@ -817,54 +748,23 @@ struct ExpPolicy {
     bool aaaa_suppress = true;      // true  = NOERROR/empty for AAAA
     bool firewall_allow = false;    // true  = install inbound allow rule
     int  concurrency = 0;           // 0 = adaptive (ProxyBridge/Tqk style)
-    // beta0.3.0: per-flow chatter is OFF by default. The beta0.2.3 field
-    // log was 6148 lines, ~5000 of them "captured / connected / closed"
-    // rows for healthy flows. Diagnostics are an OPT-IN switch, not the
-    // default; abnormal flows are still always logged.
+    // Diagnostics are opt-in; abnormal flows are always logged.
     bool flow_log = false;          // true = verbose per-flow lifecycle
-    int  stats_interval_s = 60;     // aggregate line cadence (seconds); beta0.4.2: 30->60 to cut log spam
-    // beta0.4.1: DNS is resolved ENTIRELY at the application layer — WinDivert
-    // captures UDP:53 and relays it over SOCKS5 TCP DNS (RFC 7766) to a public
-    // resolver, then synthesises the reply. NO netsh change to any adapter's
-    // DNS is performed (default), so system DNS is never polluted/touched.
-    // Set to 1 to restore the OLD beta0.4.0 behaviour (127.0.0.1 loopback
-    // proxy + netsh set dns).
-    bool system_dns_proxy = false;
-    // beta0.4.9: routing mode. The native/B route has NO Internet on this host
-    // (Wi-Fi Direct P2P group does not NAT forwarded packets; proven by ICMP
-    // tracert: 192.168.49.1 -> "destination host unreachable"). Sending ANY
-    // process down the B route drops it offline, which is why beta0.4.8's
-    // default mode 1 killed the game. The denylist is kept intact for config
-    // compatibility, but the DEFAULT is now all-relay.
-    //   0 (default) all-relay / "A++": every process, including ACE/Guard,
-    //        goes via the WinDivert local-reflection -> phone SOCKS5 route.
-    //        Combined with fast_handshake this is the shortest, lowest-fingerprint
-    //        A route (see below). DNS is always on this route.
-    //   1 anticheat-relay-only (beta0.4.8, BROKEN here): listed -> A, others
-    //        -> B(native). Only usable when the native route has Internet.
-    //   2 legacy-direct (beta0.4.1-0.4.6): listed -> B(native), others -> A.
+    int  stats_interval_s = 60;     // aggregate line cadence (seconds)
+    // relay_mode: 0 = all via SOCKS5 (the only route with Internet on a
+    // Wi-Fi Direct P2P group, which does not NAT forwarded packets); 1/2 =
+    // opt-in partial-native modes. Denylist kept for config compatibility.
     int  relay_mode = 0;
-    // beta0.4.9 "A++": pipelined SOCKS5 greeting+auth+CONNECT into a single
-    // send. beta0.5.0 REVERTED to OFF: field logs showed CONNECT_REPLY_MISSING
-    // (pipelined) on the real phone, and every failed connect is counted as an
-    // app-closed flow (the "app-closed too many" symptom). Real-phone A/B
-    // measured only ~1ms gain because the phone sits on the near Wi-Fi-Direct
-    // hop, so the pipelined handshake was pure risk with no benefit. 1 can be
-    // re-enabled on a peer that handles coalesced requests correctly.
+    // Pipelined handshake measured ~1ms on the real phone (near Wi-Fi-Direct
+    // hop) — pure risk, no benefit; re-enable only on a peer that handles
+    // coalesced requests correctly.
     bool fast_handshake = false;
-    // beta0.5.0: phone-liveness watchdog. When the phone app is closed, the
-    // phone is out of range, or its cellular uplink drops, the PC has NO other
-    // egress — so the tunnel becomes a black hole while the UI still says
-    // "connected" (the "app-closed too many" log flood). A lightweight SOCKS5
-    // CONNECT probe runs every probe_interval_s regardless of active TCP flows
-    // (so it also works when tcp=0); after probe_strikes consecutive failures
-    // the engine FAULTs and the UI tears the connection down (NO auto-reconnect
-    // by default — the user reconnects manually once the phone is back).
+    // Phone loss (app closed / out of range / cellular down) otherwise leaves
+    // a UI-"connected" black hole; a CONNECT probe every probe_interval_s
+    // FAULTs the engine after probe_strikes failures (no auto-reconnect).
     bool phone_liveness = true;     // master switch
     int  probe_interval_s = 10;     // 10s x 3 strikes = 30s to declare loss
     int  probe_strikes = 3;
-    // Legacy field kept for config compat; superseded by relay_mode.
-    bool anticheat_direct = false;
 };
 
 // Single global read-only switch, published once from Start(). Every log
@@ -872,31 +772,28 @@ struct ExpPolicy {
 // workers (they must never touch Impl after Stop).
 static std::atomic<bool> g_flow_log{false};
 static std::atomic<int>  g_stats_interval_s{60};
-// beta0.4.9 A++ pipelined handshake — beta0.5.0 default OFF (see policy above).
 // Published once from Start(); detached TcpWorkers read it so they never
 // touch Impl after Stop. DNS upstream CONNECTs always use the serial handshake.
 static std::atomic<bool> g_fast_handshake{false};
-// beta0.4.1: the app-level DNS interception branch (DnsWorker) needs the same
-// AAAA-suppression switch the loopback proxy had. Detached workers cannot
-// read Impl, so publish it once from Start().
+// AAAA suppression for the capture path; detached workers cannot read Impl.
 static std::atomic<bool> g_aaaa_suppress{true};
 
-// beta0.3.1: one anomalous line per 30 s at most. The periodic stats row
-// already carries the complete counters, so a coarse global throttle only
-// trims the repeated per-flow noise without hiding any failure trend.
-static std::atomic<uint64_t> g_warn_last_ms{0};
+// Per-category throttle: a busy TCP path must not suppress DNS/UDP warnings.
+// The first event of each category is always emitted.
+enum class WarnCat { kConnect, kDns, kUdp, kInject, kPolicy, kNat, kOther, kCount };
+static std::atomic<uint64_t> g_warn_cat_ms[static_cast<int>(WarnCat::kCount)]{};
 static void WarnLog(const std::function<void(const std::wstring&)>& log,
-                    const std::wstring& msg) {
+                    const std::wstring& msg, WarnCat cat = WarnCat::kOther) {
+    auto& last = g_warn_cat_ms[static_cast<int>(cat)];
     uint64_t now = GetTickCount64();
-    uint64_t prev = g_warn_last_ms.load();
-    if (now - prev < 30000) return;
-    if (!g_warn_last_ms.compare_exchange_strong(prev, now)) return;
+    uint64_t prev = last.load();
+    if (prev != 0 && now - prev < 30000) return;
+    if (!last.compare_exchange_strong(prev, now)) return;
     log(msg);
 }
 
 // Win32 profile API: wide paths, no exceptions (build uses -fno-exceptions),
 // no std::filesystem / ifstream(wstring) portability traps. The file lives
-// next to the exe; absent file == all defaults (beta0.1.6 behaviour).
 ExpPolicy LoadPolicy() {
     ExpPolicy p;
     wchar_t self[MAX_PATH]{};
@@ -911,50 +808,37 @@ ExpPolicy LoadPolicy() {
         buf[0] = 0;
         GetPrivateProfileStringW(sec, key, def, buf, 64, path.c_str());
     };
-    read(L"Udp443", L"proxy");
-    p.udp443_drop = (_wcsicmp(buf, L"drop") == 0);
-    read(L"IPv6", L"block");
-    p.ipv6_allow = (_wcsicmp(buf, L"allow") == 0);
-    read(L"Aaaa", L"suppress");
-    p.aaaa_suppress = (_wcsicmp(buf, L"allow") != 0);
-    read(L"FirewallInboundAllow", L"0");
-    p.firewall_allow = (_wcsicmp(buf, L"1") == 0);
-    read(L"FlowLog", L"0");
-    p.flow_log = (_wcsicmp(buf, L"1") == 0);
-    int si = GetPrivateProfileIntW(sec, L"StatsIntervalSec", 30,
-                                   path.c_str());
-    if (si >= 5 && si <= 300) p.stats_interval_s = si;
-    int c = GetPrivateProfileIntW(sec, L"ConnectConcurrency", 0,
-                                  path.c_str());
-    if (c >= 1 && c <= 64) p.concurrency = c;
-    // beta0.4.1: default 0 = never touch system DNS. Opt-in 1 restores the
-    // legacy loopback-proxy + netsh behaviour for compatibility testing.
-    read(L"SystemDnsProxy", L"0");
-    p.system_dns_proxy = (_wcsicmp(buf, L"1") == 0);
-    // beta0.4.7: anti-cheat direct bypass is OFF by default. On this host the
-    // only egress is the phone SOCKS5 relay; the native route has NO Internet,
-    // so DIRECT-bypassing ACE/Vanguard/EAC/BE/nProtect/TenProtect leaves them
-    // offline. With the switch off these processes fall back to the existing
-    // WinDivert -> SOCKS5 transparent relay (reachable, slightly higher RTT =
-    // "weak network" but online). Set 1 only on a machine with a real native
-    // route. The denylist and name recognition are kept intact.
+    // Exact-value flags. Each policy keeps its own accepted token ("drop",
+    // "allow", "1"...) so "non-allow -> fallback" semantics stay explicit.
+    auto is = [&](const wchar_t* key, const wchar_t* def, const wchar_t* val) {
+        read(key, def);
+        return _wcsicmp(buf, val) == 0;
+    };
+    // Range-checked ints: a missing key yields the INI default, an invalid
+    // one leaves the struct initialiser untouched (e.g. StatsIntervalSec:
+    // struct 60, INI-default 30, out-of-range -> 60).
+    auto num = [&](const wchar_t* key, int def, int lo, int hi, int* out) {
+        int v = GetPrivateProfileIntW(sec, key, def, path.c_str());
+        if (v >= lo && v <= hi) *out = v;
+    };
+    p.udp443_drop = is(L"Udp443", L"proxy", L"drop");
+    p.ipv6_allow = is(L"IPv6", L"block", L"allow");
+    p.aaaa_suppress = !is(L"Aaaa", L"suppress", L"allow");
+    p.firewall_allow = is(L"FirewallInboundAllow", L"0", L"1");
+    p.flow_log = is(L"FlowLog", L"0", L"1");
+    num(L"StatsIntervalSec", 30, 5, 300, &p.stats_interval_s);
+    num(L"ConnectConcurrency", 0, 1, 64, &p.concurrency);
+    // relay_mode 1/2 caveat: the native route has NO Internet, so direct-
+    // bypassed anti-cheat processes go offline there; mode 0 keeps them on
+    // the SOCKS5 relay (higher RTT, online).
     read(L"RelayMode", L"0");
     int rm = _wtoi(buf);
     if (rm >= 0 && rm <= 2) p.relay_mode = rm;
-    // beta0.4.9 A++ short-reflection handshake — beta0.5.0 default OFF
     // (CONNECT_REPLY_MISSING on the real phone; ~1ms gain only). Opt-in via 1.
-    read(L"FastHandshake", L"0");
-    p.fast_handshake = (_wcsicmp(buf, L"1") == 0);
-    // beta0.5.0 phone-liveness watchdog (default ON, 10s x 3 = 30s to fault).
-    read(L"PhoneLiveness", L"1");
-    p.phone_liveness = (_wcsicmp(buf, L"0") != 0);
-    int pi = GetPrivateProfileIntW(sec, L"ProbeIntervalSec", 10, path.c_str());
-    if (pi >= 2 && pi <= 60) p.probe_interval_s = pi;
-    int ps = GetPrivateProfileIntW(sec, L"ProbeStrikes", 3, path.c_str());
-    if (ps >= 2 && ps <= 10) p.probe_strikes = ps;
-    // Legacy alias: AntiCheatDirect=1 maps to mode 2, otherwise keep mode 0.
-    read(L"AntiCheatDirect", L"0");
-    p.anticheat_direct = (_wcsicmp(buf, L"1") == 0);
+    p.fast_handshake = is(L"FastHandshake", L"0", L"1");
+    p.phone_liveness = !is(L"PhoneLiveness", L"1", L"0");
+    num(L"ProbeIntervalSec", 10, 2, 60, &p.probe_interval_s);
+    num(L"ProbeStrikes", 3, 2, 10, &p.probe_strikes);
     return p;
 }
 
@@ -964,7 +848,6 @@ ExpPolicy LoadPolicy() {
 //   * outbound public IPv4 + IPv6, excluding loopback and impostor packets
 //     (packets WE injected must never re-enter the engine)
 //   * all directions on the listener's source port (loopback return path)
-//   * beta0.1.8 (report §06): UDP/53 addressed to the PHONE is captured on
 //     purpose. The phone's Wi-Fi Direct DHCP hands out its own address as
 //     the DNS server, but it is a SOCKS5 proxy, not a resolver. Excluding
 //     the whole phone IP made the "WinDivert intercepts DNS" fallback
@@ -986,7 +869,6 @@ std::string BuildCaptureFilter(const std::string& phone8, uint16_t local_port) {
     return f;
 }
 
-// F02: every WinDivertSend is verified. beta0.1.3 discarded the BOOL result
 // and the actual sent length at all five call sites, so an inbound injection
 // with a wrong IfIdx/SubIfIdx silently vanished while the log happily said
 // "captured". A capture is not a forward; this is the evidence line.
@@ -997,7 +879,6 @@ bool WdInject(HANDLE divert, const WD& wd, void* pkt, UINT len,
               const std::shared_ptr<EngineStats>& stats,
               const std::function<void(const std::wstring&)>& log) {
     UINT sent = 0;
-    stats->inject_attempt.fetch_add(1);
     BOOL ok = wd.send(divert, pkt, len, &sent, addr);
     if (ok && sent == len) {
         stats->inject_ok.fetch_add(1);
@@ -1014,46 +895,86 @@ bool WdInject(HANDLE divert, const WD& wd, void* pkt, UINT len,
             L" IfIdx=" + std::to_wstring(addr ? addr->Network.IfIdx : 0) +
             L"/" + std::to_wstring(addr ? addr->Network.SubIfIdx : 0) +
             L" len=" + std::to_wstring(len) + L" sent=" +
-            std::to_wstring(sent) + L" (cumulative failures " + std::to_wstring(n) + L")");
+            std::to_wstring(sent) + L" (cumulative failures " + std::to_wstring(n) + L")",
+            WarnCat::kInject);
     }
     return false;
 }
 
-// ------------------------------------------- Local DNS proxy (loopback)
-// The "intermediate layer" for name resolution. The phone's Wi-Fi Direct
-// DHCP offers its OWN address as the DNS server, but the phone is a SOCKS5
-// proxy, not a resolver — so a resolver pointed at it dies
-// (DNS_PROBE_FINISHED_BAD_CONFIG) and NCSI never reports "Internet access".
-// Instead we run a tiny in-process UDP DNS server on 127.0.0.1:53 and point
-// the phone adapter's DNS at loopback. Every query is relayed over SOCKS5
-// (TCP DNS, RFC 7766) to a public resolver. Loopback is excluded from the
-// WinDivert capture filter, so there is no packet-injection race and no
-// dependence on the phone answering DNS.
-bool SendAllRaw(SOCKET s, const uint8_t* buf, int len) {
-    int sent = 0;
-    while (sent < len) {
-        int n = send(s, reinterpret_cast<const char*>(buf + sent), len - sent, 0);
-        if (n == SOCKET_ERROR) return false;
-        sent += n;
+// ------------------------------------------------------------ DNS (in-app)
+static bool DnsValidateReply(const std::vector<uint8_t>& r,
+                             const std::vector<uint8_t>& q);
+
+// One DNS-over-TCP exchange on an already-connected socket with timeouts
+// configured: 2-byte length prefix + query, then read the framed reply.
+// fail_stage: 1 = send failed, 2 = recv/length failed. Caller owns the socket
+// and closes it on failure.
+static bool ExchangeDnsTcp(SOCKET s, const std::vector<uint8_t>& query,
+                           std::vector<uint8_t>& reply, int* fail_stage,
+                           std::chrono::steady_clock::time_point deadline) {
+    *fail_stage = 0;
+    if (query.empty() || query.size() > 4096) { *fail_stage = 2; return false; }
+    std::vector<uint8_t> req(2 + query.size());
+    req[0] = static_cast<uint8_t>(query.size() >> 8);
+    req[1] = static_cast<uint8_t>(query.size());
+    std::memcpy(req.data() + 2, query.data(), query.size());
+    if (!ExpSendAll(s, req.data(), (int)req.size())) {
+        *fail_stage = 1; return false;
     }
-    return true;
-}
-bool RecvAllRaw(SOCKET s, uint8_t* buf, int len) {
-    int got = 0;
-    while (got < len) {
-        int n = recv(s, reinterpret_cast<char*>(buf + got), len - got, 0);
-        if (n <= 0) return false;
-        got += n;
+    uint8_t lenb[2];
+    if (!ExpRecvAllUntil(s, lenb, 2, deadline)) { *fail_stage = 2; return false; }
+    int rlen = (lenb[0] << 8) | lenb[1];
+    if (rlen < 12 || rlen > 65535) { *fail_stage = 2; return false; }  // DNS msg >= 12B
+    reply.resize((size_t)rlen);
+    if (!ExpRecvAllUntil(s, reply.data(), rlen, deadline)) {
+        *fail_stage = 2; return false;
     }
+    if (!DnsValidateReply(reply, query)) { *fail_stage = 3; return false; }  // protocol
     return true;
 }
 
-// ---- DNS positive cache + serve-stale (beta0.2.1) -------------------------
-// Field beta0.2.0: DNS 成功 94 失败 0 yet the user saw "Internet 一会儿有一会儿
-// 没有". Every query paid a full SOCKS5 TCP dial + exchange (~50-300ms), and
-// any phone-side stall made ALL lookups fail simultaneously. A small positive
-// cache (TTL clamped to 30..300s) plus a 5-minute serve-stale window on
-// upstream failure keeps pages resolving across those hiccups.
+
+// Shared IPv4 UDP reply builder + injector (DNS reply, AAAA suppression and
+// the UDP recv path). src/dst are network order. Returns the WdInject result;
+// each caller keeps its own statistics and policy.
+static bool InjectUdpReply(HANDLE divert, const WD& wd,
+                           uint32_t src_ip_net, uint16_t src_port_net,
+                           uint32_t dst_ip_net, uint16_t dst_port_net,
+                           const uint8_t* payload, size_t plen,
+                           uint32_t if_idx, uint32_t sub_if_idx,
+                           const std::shared_ptr<EngineStats>& stats,
+                           const std::function<void(const std::wstring&)>& log,
+                           const wchar_t* tag) {
+    if (payload == nullptr || plen == 0 || plen > 65535 - 28) return false;
+    size_t psz = sizeof(WINDIVERT_IPHDR) + sizeof(WINDIVERT_UDPHDR) + plen;
+    std::vector<uint8_t> pkt(psz, 0);
+    auto* iph = reinterpret_cast<WINDIVERT_IPHDR*>(pkt.data());
+    auto* udph = reinterpret_cast<WINDIVERT_UDPHDR*>(
+        pkt.data() + sizeof(WINDIVERT_IPHDR));
+    iph->Version = 4;
+    iph->HdrLength = sizeof(WINDIVERT_IPHDR) / 4;
+    iph->Length = htons(static_cast<uint16_t>(psz));
+    iph->TTL = 64;
+    iph->Protocol = IPPROTO_UDP;
+    iph->SrcAddr = src_ip_net;
+    iph->DstAddr = dst_ip_net;
+    udph->SrcPort = src_port_net;
+    udph->DstPort = dst_port_net;
+    udph->Length = htons(static_cast<uint16_t>(sizeof(WINDIVERT_UDPHDR) + plen));
+    std::memcpy(pkt.data() + sizeof(WINDIVERT_IPHDR) +
+                    sizeof(WINDIVERT_UDPHDR), payload, plen);
+    WINDIVERT_ADDRESS addr{};
+    addr.Outbound = FALSE;
+    addr.Loopback = FALSE;
+    addr.Network.IfIdx = if_idx;
+    addr.Network.SubIfIdx = sub_if_idx;
+    wd.checksums(pkt.data(), (UINT)psz, &addr, 0);
+    return WdInject(divert, wd, pkt.data(), (UINT)psz, &addr, tag, 0, stats, log);
+}
+
+// A small positive-answer cache keeps pages resolving without paying a full
+// SOCKS5 TCP dial + exchange per query. Fresh entries only — expired answers
+// are deleted on sight and never served.
 struct DnsCacheEntry {
     std::vector<uint8_t> reply;  // stored as sent; ID patched at serve time
     int64_t fetched_ms = 0;      // steady_clock epoch ms
@@ -1070,9 +991,12 @@ static int64_t DnsCacheNowMs() {
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-// Skip a (possibly compressed) domain name starting at off. Returns the
-// offset AFTER the name, or -1 on malformed input. Compression pointers are
-// skipped as 2 bytes, never followed (answers only ever shrink the walk).
+// Bounded walk over one (possibly compressed) domain name starting at off.
+// Returns the offset AFTER the name in the stream, or -1 on malformed input:
+// out-of-range data, a pointer that does not point strictly backwards inside
+// the frame, reserved label types (top bits 01/10), or an over-nested name.
+// Pointers are validated, never followed — the walk only needs where the
+// name ends.
 static int DnsSkipName(const uint8_t* d, size_t len, int off) {
     int guard = 0;
     while (off < (int)len) {
@@ -1080,37 +1004,253 @@ static int DnsSkipName(const uint8_t* d, size_t len, int off) {
         if (l == 0) return off + 1;
         if ((l & 0xC0) == 0xC0) {
             if (off + 1 >= (int)len) return -1;
+            int target = ((l & 0x3F) << 8) | d[off + 1];
+            if (target >= off) return -1;   // must point strictly backwards
             return off + 2;
         }
+        if ((l & 0xC0) != 0x00) return -1;  // 0x40/0x80: reserved label types
+        if (off + 1 + l > (int)len) return -1;
         off += 1 + l;
         if (++guard > 128) return -1;
     }
     return -1;
 }
 
-// Cache key: lowercased QNAME (raw label bytes) + '|' + QTYPE. "" if the
-// query is malformed.
-static std::string DnsCacheKey(const std::vector<uint8_t>& q) {
-    if (q.size() < 12) return "";
+// Read one (possibly compressed) domain name into canonical form: labels
+// joined by '.', lowercased per RFC 1035 sec 2.3.3 (0x20 case semantics are
+// not significant in DNS comparisons). next_off receives the stream position
+// after the name — where the following fixed-size field starts. Returns
+// false on malformed input (same rules as DnsSkipName, plus jump caps).
+static bool DnsReadName(const uint8_t* d, size_t len, int off,
+                        std::string* out, int* next_off) {
+    std::string name;
+    int pos = off;
+    int end = -1;   // stream position after the whole name
+    for (int jumps = 0, labels = 0;;) {
+        if (pos < 0 || pos >= (int)len) return false;
+        uint8_t l = d[pos];
+        if (l == 0) {
+            if (end < 0) end = pos + 1;
+            break;
+        }
+        if ((l & 0xC0) == 0xC0) {
+            if (pos + 1 >= (int)len) return false;
+            int target = ((l & 0x3F) << 8) | d[pos + 1];
+            if (target >= pos) return false;   // must point strictly backwards
+            if (end < 0) end = pos + 2;
+            if (++jumps > 128) return false;   // pointer loop / over-nested
+            pos = target;
+            continue;
+        }
+        if ((l & 0xC0) != 0x00) return false;  // reserved label types
+        if (pos + 1 + l > (int)len) return false;
+        if (!name.empty()) name += '.';
+        for (int i = 1; i <= l; ++i) {
+            char c = static_cast<char>(d[pos + i]);
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            name += c;
+        }
+        pos += 1 + l;
+        if (++labels > 128 || name.size() > 255) return false;  // RFC 1035 caps
+    }
+    if (out) *out = std::move(name);
+    if (next_off) *next_off = end;
+    return true;
+}
+
+// --------------------------- shared DNS wire helpers (dns_shared.h) -------
+}  // namespace (leave the private helper scope; dns_shared.h owns linkhelm::dns)
+namespace dns {
+
+std::vector<uint8_t> BuildAQuery(uint16_t id, const char* name) {
+    std::vector<uint8_t> q;
+    if (name == nullptr) return q;
+    const size_t len = std::strlen(name);
+    if (len > 253) return q;
+    q.reserve(12 + len + 6);
+    q.push_back(static_cast<uint8_t>(id >> 8));
+    q.push_back(static_cast<uint8_t>(id & 0xFF));
+    q.push_back(0x01); q.push_back(0x00);   // RD=1, opcode=QUERY
+    q.push_back(0x00); q.push_back(0x01);   // QDCOUNT=1
+    for (int i = 0; i < 6; ++i) q.push_back(0x00);
+    size_t begin = 0;
+    while (begin < len) {
+        size_t dot = std::strlen(name + begin);
+        const char* p = std::strchr(name + begin, '.');
+        size_t label = p ? static_cast<size_t>(p - (name + begin)) : dot;
+        if (label == 0 || label > 63) return {};
+        q.push_back(static_cast<uint8_t>(label));
+        q.insert(q.end(), name + begin, name + begin + label);
+        begin += label;
+        if (!p) break;
+        ++begin;
+    }
+    q.push_back(0x00);                      // root label
+    q.push_back(0x00); q.push_back(0x01);   // QTYPE=A
+    q.push_back(0x00); q.push_back(0x01);   // QCLASS=IN
+    return q;
+}
+
+MatchResult MatchReply(const uint8_t* r, size_t rn,
+                       const uint8_t* q, size_t qn) {
+    MatchResult out;
+    if (r == nullptr || q == nullptr || rn < 12 || qn < 12) return out;
+    if (r[0] != q[0] || r[1] != q[1]) {
+        out.verdict = Verdict::Unmatched;
+        return out;
+    }
+    const uint16_t rf = ReadU16(r + 2), qf = ReadU16(q + 2);
+    if ((rf & 0x8000) == 0 || (rf & 0x7800) != (qf & 0x7800)) return out;
+    const uint16_t rqd = ReadU16(r + 4), qqd = ReadU16(q + 4);
+    if (rqd != qqd || qqd < 1) return out;
+    int roff = 12, qoff = 12;
+    std::string rname, qname;
+    for (uint16_t i = 0; i < qqd; ++i) {
+        if (!DnsReadName(r, rn, roff, &rname, &roff) ||
+            roff < 0 || roff + 4 > static_cast<int>(rn)) return out;
+        if (!DnsReadName(q, qn, qoff, &qname, &qoff) ||
+            qoff < 0 || qoff + 4 > static_cast<int>(qn)) return out;
+        if (rname != qname || ReadU16(r + roff) != ReadU16(q + qoff) ||
+            ReadU16(r + roff + 2) != ReadU16(q + qoff + 2)) {
+            out.verdict = Verdict::Unmatched;
+            return out;
+        }
+        roff += 4;
+        qoff += 4;
+    }
+    out.rcode = rf & 0x0F;
+    out.verdict = out.rcode == 0 ? Verdict::Ok : Verdict::Refused;
+    return out;
+}
+
+ProbeOutcome ProbeUdp(const std::vector<std::string>& servers, uint16_t id,
+                      int total_timeout_ms) {
+    ProbeOutcome out;
+    if (servers.empty()) { out.reason = "no_candidates"; return out; }
+    const auto query = BuildAQuery(id);
+    if (query.empty()) { out.reason = "bad_query"; return out; }
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(total_timeout_ms);
+    for (size_t i = 0; i < servers.size(); ++i) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) { out.reason = "timeout"; break; }
+        int budget = static_cast<int>(std::chrono::duration_cast<
+            std::chrono::milliseconds>(deadline - now).count()) /
+            static_cast<int>(servers.size() - i);
+        if (budget < 1500) budget = 1500;
+        const auto stop = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(budget);
+        SOCKET s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (s == INVALID_SOCKET) { out.reason = "socket_error"; continue; }
+        sockaddr_in target{};
+        target.sin_family = AF_INET;
+        target.sin_port = htons(dns::kPort);
+        if (inet_pton(AF_INET, servers[i].c_str(), &target.sin_addr) != 1) {
+            closesocket(s); out.reason = "bad_candidate"; continue;
+        }
+        out.server = servers[i];
+        if (sendto(s, reinterpret_cast<const char*>(query.data()),
+                   static_cast<int>(query.size()), 0,
+                   reinterpret_cast<sockaddr*>(&target), sizeof(target)) !=
+            static_cast<int>(query.size())) {
+            closesocket(s); out.reason = "send_error"; continue;
+        }
+        uint8_t buf[2048];
+        for (;;) {
+            const auto left_ms = std::chrono::duration_cast<
+                std::chrono::milliseconds>(stop - std::chrono::steady_clock::now()).count();
+            if (left_ms <= 0) { out.reason = "timeout"; break; }
+            fd_set rd;
+            FD_ZERO(&rd); FD_SET(s, &rd);
+            timeval tv{static_cast<long>(left_ms / 1000),
+                       static_cast<long>((left_ms % 1000) * 1000)};
+            const int n = select(0, &rd, nullptr, nullptr, &tv);
+            if (n <= 0) { out.reason = "timeout"; break; }
+            sockaddr_in from{};
+            int fl = sizeof(from);
+            const int got = recvfrom(s, reinterpret_cast<char*>(buf), sizeof(buf), 0,
+                                     reinterpret_cast<sockaddr*>(&from), &fl);
+            if (got < 12) { out.reason = "short_reply"; continue; }
+            if (from.sin_addr.S_un.S_addr != target.sin_addr.S_un.S_addr ||
+                from.sin_port != target.sin_port) { out.reason = "unexpected_source"; continue; }
+            const MatchResult m = MatchReply(buf, static_cast<size_t>(got),
+                                             query.data(), query.size());
+            if (m.verdict == Verdict::Ok) {
+                out.ok = true;
+                out.reason = "ok";
+                out.rcode = 0;
+                out.latency_ms = static_cast<int>(std::chrono::duration_cast<
+                    std::chrono::milliseconds>(std::chrono::steady_clock::now() - now).count());
+                closesocket(s);
+                return out;
+            }
+            out.reason = m.verdict == Verdict::Refused ? "refused" :
+                         m.verdict == Verdict::Unmatched ? "unmatched" : "invalid";
+            out.rcode = m.rcode;
+        }
+        closesocket(s);
+        if (out.ok) break;
+    }
+    return out;
+}
+
+}  // namespace dns
+namespace {
+
+// Validate a DNS reply frame against the query we sent: transaction ID must
+// match, QR must be 1, the opcode must be echoed, and EVERY question must
+// repeat the query's name (case-insensitive per DNS semantics), QTYPE and
+// QCLASS. A reply for a different domain carrying the same ID/type/class —
+// or a frame whose compression pointers run out of bounds — means the link
+// returned garbage: the caller must retire the connection, not pool it.
+static bool DnsValidateReply(const std::vector<uint8_t>& r,
+                             const std::vector<uint8_t>& q) {
+    if (r.empty() || q.empty()) return false;
+    // A SERVFAIL/NXDOMAIN is a valid forwarded answer: it must still reach the
+    // application. Only the diagnostic path requires Verdict::Ok.
+    const dns::MatchResult m = dns::MatchReply(r.data(), r.size(),
+                                               q.data(), q.size());
+    return m.verdict == dns::Verdict::Ok || m.verdict == dns::Verdict::Refused;
+}
+
+// Only plain single-question IN queries without EDNS are cacheable; anything
+// else (EDNS/DNSSEC options, multi-question frames) bypasses the cache and
+// goes straight upstream.
+static bool DnsCacheableQuery(const std::vector<uint8_t>& q) {
+    if (q.size() < 12) return false;
+    uint16_t qd = (uint16_t)((q[4] << 8) | q[5]);
+    uint16_t ar = (uint16_t)((q[10] << 8) | q[11]);
+    if (qd != 1 || ar != 0) return false;
     int off = DnsSkipName(q.data(), q.size(), 12);
-    if (off < 0 || off + 4 > (int)q.size()) return "";
-    uint16_t qtype = (uint16_t)((q[off] << 8) | q[off + 1]);
+    if (off < 0 || off + 4 > (int)q.size()) return false;
+    uint16_t qclass = (uint16_t)((q[off + 2] << 8) | q[off + 3]);
+    return qclass == 1;  // IN
+}
+
+// Key = resolver + full query bytes minus the transaction ID. Every semantic
+// difference (RD/CD flags, EDNS options, QNAME case, QTYPE) lands in the key,
+// so two queries can never collide across meaning.
+static std::string DnsCacheKey(const std::vector<uint8_t>& q,
+                               uint32_t resolver_ip_net) {
+    if (!DnsCacheableQuery(q)) return "";
     std::string key;
-    key.reserve((size_t)(off - 12) + 8);
-    for (int i = 12; i < off; ++i)
-        key.push_back((char)std::tolower(q[i]));
+    key.reserve((size_t)q.size() + 16);
+    key += std::to_string(resolver_ip_net);
     key += '|';
-    key += std::to_string(qtype);
+    key.append(reinterpret_cast<const char*>(q.data()) + 2, q.size() - 2);
     return key;
 }
 
-// Minimum TTL across the answer records, clamped to [30s, 300s]. -1 when the
-// message is malformed, non-zero RCODE, or has no positive answers (never
-// cache negative replies).
+// Minimum TTL across ALL answer records, clamped to [1s, 300s]. -1 when the
+// message is malformed, not a response (QR=0), truncated (TC=1), carries an
+// error RCODE, declares answers it does not actually carry (truncation), or
+// has only TTL=0 records — none of those may ever be cached.
 static int64_t DnsReplyMinTtlMs(const std::vector<uint8_t>& r) {
     if (r.size() < 12) return -1;
     uint16_t flags = (uint16_t)((r[2] << 8) | r[3]);
-    if ((flags & 0x000F) != 0) return -1;
+    if ((flags & 0x8000) == 0) return -1;      // QR=0: not a response
+    if ((flags & 0x0200) != 0) return -1;      // TC=1: truncated
+    if ((flags & 0x000F) != 0) return -1;      // error RCODE
     uint16_t an = (uint16_t)((r[6] << 8) | r[7]);
     if (an == 0) return -1;
     int off = 12;
@@ -1121,7 +1261,7 @@ static int64_t DnsReplyMinTtlMs(const std::vector<uint8_t>& r) {
         off = o + 4;
     }
     int64_t min_ttl = -1;
-    for (int i = 0; i < an && off + 10 <= (int)r.size(); ++i) {
+    for (int i = 0; i < an; ++i) {  // must consume exactly ANCOUNT records
         int o = DnsSkipName(r.data(), r.size(), off);
         if (o < 0 || o + 10 > (int)r.size()) return -1;
         uint32_t ttl = ((uint32_t)r[o + 4] << 24) | ((uint32_t)r[o + 5] << 16) |
@@ -1130,17 +1270,18 @@ static int64_t DnsReplyMinTtlMs(const std::vector<uint8_t>& r) {
         off = o + 10 + rdlen;
         if (off > (int)r.size()) return -1;
         int64_t t = (int64_t)ttl * 1000;
+        if (t == 0) return -1;                 // TTL=0: not cacheable
         if (min_ttl < 0 || t < min_ttl) min_ttl = t;
     }
     if (min_ttl < 0) return -1;
-    if (min_ttl < 30000) min_ttl = 30000;
-    if (min_ttl > 300000) min_ttl = 300000;
+    if (min_ttl > 300000) min_ttl = 300000;    // hard cap only, never raised
     return min_ttl;
 }
 
 static void DnsCacheStore(DnsCache* c, const std::vector<uint8_t>& q,
-                          const std::vector<uint8_t>& reply) {
-    std::string key = DnsCacheKey(q);
+                          const std::vector<uint8_t>& reply,
+                          uint32_t resolver_ip_net) {
+    std::string key = DnsCacheKey(q, resolver_ip_net);
     if (key.empty()) return;
     int64_t ttl = DnsReplyMinTtlMs(reply);
     if (ttl <= 0) return;
@@ -1149,306 +1290,147 @@ static void DnsCacheStore(DnsCache* c, const std::vector<uint8_t>& q,
     e.fetched_ms = DnsCacheNowMs();
     e.ttl_ms = ttl;
     std::lock_guard<std::mutex> lk(c->mtx);
-    if (c->map.size() > 512) c->map.clear();  // crude bound; entries are tiny
+    if (c->map.size() >= 512) {
+        // bounded eviction: drop only the single oldest entry. Wiping the
+        // whole table would burst-miss every lookup at the cap.
+        auto oldest = c->map.begin();
+        for (auto it = c->map.begin(); it != c->map.end(); ++it)
+            if (it->second.fetched_ms < oldest->second.fetched_ms) oldest = it;
+        c->map.erase(oldest);
+    }
     c->map[key] = std::move(e);
 }
 
-// Fresh hit: age < TTL (always served). Stale hit: age < TTL + 300s (only
-// used as a last resort when the upstream is unreachable). The transaction
-// ID is patched to the NEW query's ID — stub resolvers match on it.
+// Subtract elapsed seconds from every answer/authority RR TTL in a stored
+// reply. The additional section is left alone: an OPT pseudo-record stores
+// control flags in its "TTL" field, not a TTL. Returns records patched.
+static int DnsAgeReply(std::vector<uint8_t>& r, int64_t seconds) {
+    if (r.size() < 12 || seconds <= 0) return 0;
+    int qd = (uint16_t)((r[4] << 8) | r[5]);
+    int total = (uint16_t)((r[6] << 8) | r[7]) +   // ANCOUNT
+                (uint16_t)((r[8] << 8) | r[9]);    // NSCOUNT
+    int off = 12;
+    for (int i = 0; i < qd; ++i) {                 // skip the question section
+        int o = DnsSkipName(r.data(), r.size(), off);
+        if (o < 0 || o + 4 > (int)r.size()) return 0;
+        off = o + 4;
+    }
+    int patched = 0;
+    for (int i = 0; i < total; ++i) {
+        int o = DnsSkipName(r.data(), r.size(), off);
+        if (o < 0 || o + 10 > (int)r.size()) return patched;
+        uint16_t rdlen = (uint16_t)((r[o + 8] << 8) | r[o + 9]);
+        off = o + 10 + rdlen;
+        if (off > (int)r.size()) return patched;
+        uint32_t ttl = ((uint32_t)r[o + 4] << 24) | ((uint32_t)r[o + 5] << 16) |
+                       ((uint32_t)r[o + 6] << 8) | (uint32_t)r[o + 7];
+        int64_t aged = (int64_t)ttl - seconds;
+        if (aged < 0) aged = 0;
+        r[o + 4] = (uint8_t)(aged >> 24);
+        r[o + 5] = (uint8_t)(aged >> 16);
+        r[o + 6] = (uint8_t)(aged >> 8);
+        r[o + 7] = (uint8_t)aged;
+        ++patched;
+    }
+    return patched;
+}
+
+// Fresh-only lookup: false when the entry is missing or expired; expired
+// entries are deleted on sight and never served. The lock only copies the
+// entry; TTL ageing and the ID patch run on the copy outside the lock, so
+// the served TTLs reflect the time already spent in the cache (a 120s entry
+// read 2s later answers with 118s). The transaction ID is patched to the NEW
+// query's ID — stub resolvers match on it.
 static bool DnsCacheLookup(DnsCache* c, const std::vector<uint8_t>& q,
-                           std::vector<uint8_t>* reply_out, bool* stale_out) {
-    *stale_out = false;
-    std::string key = DnsCacheKey(q);
+                           std::vector<uint8_t>* reply_out,
+                           uint32_t resolver_ip_net) {
+    std::string key = DnsCacheKey(q, resolver_ip_net);
     if (key.empty()) return false;
     int64_t now = DnsCacheNowMs();
-    std::lock_guard<std::mutex> lk(c->mtx);
-    auto it = c->map.find(key);
-    if (it == c->map.end()) return false;
-    int64_t age = now - it->second.fetched_ms;
-    if (age < 0) age = 0;
-    bool fresh = age < it->second.ttl_ms;
-    bool stale = age < it->second.ttl_ms + 300000;
-    if (!fresh && !stale) return false;
-    *stale_out = !fresh;
-    *reply_out = it->second.reply;
-    if (reply_out->size() >= 2 && q.size() >= 2) {
-        (*reply_out)[0] = q[0];
-        (*reply_out)[1] = q[1];
+    std::vector<uint8_t> copy;
+    int64_t age = 0;
+    {
+        std::lock_guard<std::mutex> lk(c->mtx);
+        auto it = c->map.find(key);
+        if (it == c->map.end()) return false;
+        age = now - it->second.fetched_ms;
+        if (age < 0) age = 0;
+        if (age >= it->second.ttl_ms) {
+            c->map.erase(it);   // expired on read: drop it, never serve stale
+            return false;
+        }
+        copy = it->second.reply;
     }
+    DnsAgeReply(copy, age / 1000);
+    if (copy.size() >= 2 && q.size() >= 2) {
+        copy[0] = q[0];
+        copy[1] = q[1];
+    }
+    *reply_out = std::move(copy);
     return true;
 }
 
-struct DnsProxy {
-    SOCKET sock = INVALID_SOCKET;
-    std::atomic<bool> running{false};
-    std::atomic<int> budget{0};
-    std::mutex pool_mtx;
-    std::vector<SOCKET> pool;     // idle SOCKS5-TCP links to upstream:53
-    size_t pool_cap = 8;
-    std::string upstream = "223.5.5.5";
-    std::string fallback = "8.8.8.8";
-    // exp_policy.ini Aaaa=allow disables suppression for compatibility tests.
-    std::atomic<bool> aaaa_suppress{true};
-    // beta0.2.1: positive cache — most lookups never leave the PC, and a
-    // phone-side hiccup no longer makes every resolution fail at once.
-    DnsCache cache;
-    // beta0.2.3: rate limiter for upstream-failure logs. Worker threads are
-    // detached, so a dead phone would otherwise flood the UI log.
-    std::atomic<int64_t> last_upstream_log_ms{0};
+// One endpoint-keyed pool link shared by both DNS paths: a link dialed to
+// resolver A is never handed to a query addressed to resolver B.
+struct DnsPoolLink {
+    SOCKET s = INVALID_SOCKET;
+    uint32_t ip_net = 0;
+    uint16_t port_net = 0;
 };
 
-// beta0.4.2: cache shared by the DEFAULT application-level DNS path (DnsWorker,
-// detached threads). DnsProxy above has its own cache but that loopback path is
-// disabled by default, so repeated lookups used to flood the phone with fresh
-// SOCKS5 connections. This keeps hot names answered locally, inside the app.
-static DnsCache g_app_dns_cache;
 
-// beta0.4.3: the application-level DNS path used to open a FRESH SOCKS5 TCP
-// connection to the phone for every single query and close it afterwards
-// (beta0.4.1 dropped the loopback proxy's mature pool when it switched paths).
-// With ~1000 queries that flooded the phone's 8080 accept queue: TCP DNS
-// queries AND data-plane CONNECTs started timing out even to 192.168.49.1
-// itself. Mirror DnsProxy's proven pool: keep a handful of healthy links to
-// the upstream resolver and reuse them; retire a link that the peer closed
-// while idle and redial once. DnsWorker runs detached, so the pool is global.
+// The app-level path runs detached, so its pool is global. Both paths share
+// the same endpoint-keyed take/return logic; only the instances differ.
 struct AppDnsPool {
     std::mutex mtx;
-    std::vector<SOCKET> links;
-    size_t cap = 8;       // same as the loopback DnsProxy pool_cap
+    std::vector<DnsPoolLink> links;
+    size_t cap = 8;
 };
+// Cache for application-level DNS (shared by all DnsWorkers).
+static DnsCache g_app_dns_cache;
+
 static AppDnsPool g_app_dns_pool;
 
+static SOCKET DnsPoolTake(std::vector<DnsPoolLink>& links, std::mutex& mtx,
+                          uint32_t ip_net, uint16_t port_net) {
+    std::lock_guard<std::mutex> lk(mtx);
+    for (auto it = links.begin(); it != links.end(); ++it) {
+        if (it->ip_net == ip_net && it->port_net == port_net) {
+            SOCKET s = it->s;
+            links.erase(it);
+            return s;
+        }
+    }
+    return INVALID_SOCKET;
+}
+static void DnsPoolReturn(std::vector<DnsPoolLink>& links, std::mutex& mtx,
+                          size_t cap, SOCKET s, uint32_t ip_net, uint16_t port_net) {
+    bool keep = false;
+    {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (links.size() < cap) { links.push_back({s, ip_net, port_net}); keep = true; }
+    }
+    if (!keep) closesocket(s);  // close outside the lock
+}
 static void AppDnsPoolDrain() {
     std::lock_guard<std::mutex> lk(g_app_dns_pool.mtx);
-    for (SOCKET s : g_app_dns_pool.links) closesocket(s);
+    for (auto& l : g_app_dns_pool.links) closesocket(l.s);
     g_app_dns_pool.links.clear();
 }
 
-void DnsQueryWorker(DnsProxy* p, std::vector<uint8_t> query, sockaddr_in client,
-                    const std::string& phone8, uint16_t phone_port,
-                    const ExpAuth& auth, std::shared_ptr<EngineStats> stats,
-                    const std::function<void(const std::wstring&)>& log) {
-    p->budget.fetch_add(1);
-    // beta0.2.3: rate-limited upstream-failure log (max 1 / 3s across ALL
-    // detached workers — CAS decides the single winner).
-    auto log_upstream = [&](const std::wstring& msg) {
-        int64_t now = DnsCacheNowMs();
-        int64_t last = p->last_upstream_log_ms.load(std::memory_order_relaxed);
-        if (now - last < 3000) return;
-        if (!p->last_upstream_log_ms.compare_exchange_strong(last, now)) return;
-        log(msg);
-    };
-    bool ok = false;
-    if (query.size() >= 12 && query.size() <= 4096) {
-        // beta0.2.1: fresh cache hit answers without touching the phone.
-        {
-            std::vector<uint8_t> creply;
-            bool stale = false;
-            if (DnsCacheLookup(&p->cache, query, &creply, &stale) && !stale) {
-                sendto(p->sock, reinterpret_cast<const char*>(creply.data()),
-                       (int)creply.size(), 0,
-                       reinterpret_cast<sockaddr*>(&client), sizeof(client));
-                stats->dns_ok.fetch_add(1);
-                stats->dns_cache_hit.fetch_add(1);
-                p->budget.fetch_sub(1);
-                return;
-            }
-        }
-        // TCP DNS (RFC 7766): 2-byte length prefix, then the message
-        std::vector<uint8_t> req(2 + query.size());
-        req[0] = static_cast<uint8_t>(query.size() >> 8);
-        req[1] = static_cast<uint8_t>(query.size());
-        std::memcpy(req.data() + 2, query.data(), query.size());
-
-        // Plan §6: a pooled SOCKS5 TCP link can be closed by the peer while
-        // idle. Its first reuse then fails with no response. Close it, force a
-        // FRESH dial on the second attempt and retry this exact query once.
-        // Both outcomes are counted so the behaviour is observable in logs.
-        for (int attempt = 0; attempt < 2 && !ok; ++attempt) {
-            SOCKET s = INVALID_SOCKET;
-            bool from_pool = false;
-            std::string err;
-            if (attempt == 0) {
-                std::lock_guard<std::mutex> lk(p->pool_mtx);
-                if (!p->pool.empty()) {
-                    s = p->pool.back();
-                    p->pool.pop_back();
-                    from_pool = true;
-                }
-            }
-            if (s == INVALID_SOCKET) {
-                for (const std::string& up : {p->upstream, p->fallback}) {
-                    uint32_t up_net = IpToNet(up);
-                    s = ExpSocks5TcpConnect(phone8, phone_port, auth, up_net,
-                                            htons(53), &err);
-                    if (s != INVALID_SOCKET) {
-                        if (attempt > 0) stats->dns_pool_redial_ok.fetch_add(1);
-                        break;
-                    }
-                }
-            }
-            if (s == INVALID_SOCKET) {
-                // beta0.2.3: name the failure instead of a bare DNS 失败 —
-                // distinguishes phone-unreachable from resolver-timeout.
-                stats->dns_up_connect_fail.fetch_add(1);
-                log_upstream(L"[exp] DNS upstream CONNECT failed (both resolvers unreachable): " +
-                             FromUtf8(err));
-                break;
-            }
-
-            DWORD tmo = 5000;
-            setsockopt(s, SOL_SOCKET, SO_RCVTIMEO,
-                       reinterpret_cast<const char*>(&tmo), sizeof(tmo));
-            setsockopt(s, SOL_SOCKET, SO_SNDTIMEO,
-                       reinterpret_cast<const char*>(&tmo), sizeof(tmo));
-            std::vector<uint8_t> reply;
-            int fail_stage = 0;   // 1 = send, 2 = recv
-            int fail_err = 0;
-            bool link_failed = false;
-            if (!SendAllRaw(s, req.data(), (int)req.size())) {
-                link_failed = true;
-                fail_stage = 1;
-                fail_err = WSAGetLastError();
-            } else {
-                uint8_t lenb[2];
-                if (!RecvAllRaw(s, lenb, 2)) {
-                    link_failed = true;
-                    fail_stage = 2;
-                    fail_err = WSAGetLastError();
-                } else {
-                    int rlen = (lenb[0] << 8) | lenb[1];
-                    if (rlen <= 0 || rlen > 65535) {
-                        link_failed = true;
-                        fail_stage = 2;
-                    } else {
-                        reply.resize((size_t)rlen);
-                        if (!RecvAllRaw(s, reply.data(), rlen)) {
-                            link_failed = true;
-                            fail_stage = 2;
-                            fail_err = WSAGetLastError();
-                        }
-                    }
-                }
-            }
-            if (link_failed) {
-                if (fail_stage == 1) stats->dns_up_send_fail.fetch_add(1);
-                else stats->dns_up_recv_fail.fetch_add(1);
-                if (from_pool) stats->dns_pool_reuse_fail.fetch_add(1);
-                log_upstream(std::wstring(L"[exp] DNS upstream") +
-                             (fail_stage == 1 ? L"send" : L"recv") +
-                             L"failed err=" + std::to_wstring(fail_err) +
-                             L"(" + (from_pool ? L"pooled link" : L"fresh dial") +
-                             L") - closing and retrying");
-                closesocket(s);
-                continue;  // retry once with a fresh link
-            }
-            // healthy link: hand it back to the pool for reuse
-            {
-                std::lock_guard<std::mutex> lk(p->pool_mtx);
-                if (p->pool.size() < p->pool_cap) p->pool.push_back(s);
-                else closesocket(s);
-            }
-            int n = sendto(p->sock,
-                           reinterpret_cast<const char*>(reply.data()),
-                           (int)reply.size(), 0,
-                           reinterpret_cast<sockaddr*>(&client),
-                           sizeof(client));
-            ok = (n == (int)reply.size());
-            if (ok) DnsCacheStore(&p->cache, query, reply);
-            // a local sendto failure is NOT a link failure: do not redial
-        }
-        // beta0.2.1 serve-stale: both upstream attempts failed (phone link
-        // hiccup) — a cached answer no older than TTL+5min is far better
-        // than NXDOMAIN-by-silence for every app on the machine.
-        if (!ok) {
-            std::vector<uint8_t> creply;
-            bool stale = false;
-            if (DnsCacheLookup(&p->cache, query, &creply, &stale) && stale) {
-                sendto(p->sock, reinterpret_cast<const char*>(creply.data()),
-                       (int)creply.size(), 0,
-                       reinterpret_cast<sockaddr*>(&client), sizeof(client));
-                ok = true;
-                stats->dns_stale_served.fetch_add(1);
-            }
-        }
-    }
-    if (ok) stats->dns_ok.fetch_add(1);
-    else stats->dns_fail.fetch_add(1);
-    p->budget.fetch_sub(1);
-}
-
-void DnsProxyLoop(DnsProxy* p, const std::string& phone8, uint16_t phone_port,
-                  const ExpAuth& auth, std::shared_ptr<EngineStats> stats,
-                  const std::function<void(const std::wstring&)>& log) {
-    uint8_t buf[65535];
-    int64_t last_reset_log_ms = 0;
-    while (p->running.load()) {
-        sockaddr_in client{};
-        int cl = sizeof(client);
-        int n = recvfrom(p->sock, reinterpret_cast<char*>(buf), sizeof(buf), 0,
-                         reinterpret_cast<sockaddr*>(&client), &cl);
-        if (n == SOCKET_ERROR) {
-            int e = WSAGetLastError();
-            if (!p->running.load()) break;
-            if (e == WSAEWOULDBLOCK) continue;
-            // beta0.2.3: WSAECONNRESET (10054) — Windows delivers the ICMP
-            // port-unreachable of an EARLIER reply (the client's ephemeral
-            // port closed between query and reply) as an error on the NEXT
-            // recvfrom. WSAETIMEDOUT (10060) is the same class. Both report
-            // a PAST datagram; they are never a reason to stop serving NEW
-            // queries. The old code broke out of the loop here: port 53
-            // stayed bound but nothing answered — every resolution on the
-            // machine timed out until restart (DNS 一会儿有一会儿没有).
-            if (e == WSAECONNRESET || e == WSAETIMEDOUT) {
-                stats->dns_loop_reset.fetch_add(1);
-                int64_t now = DnsCacheNowMs();
-                if (now - last_reset_log_ms >= 3000) {
-                    last_reset_log_ms = now;
-                    log(L"[exp] DNS receive loop got UDP err=" +
-                        std::to_wstring(e) +
-                        L"(earlier reply went to a closed port, ignored)");
-                }
-                continue;
-            }
-            stats->dns_loop_fatal.fetch_add(1);
-            log(L"[exp] DNS_DEGRADED: receive loop fatal err=" +
-                std::to_wstring(e) + L" - local DNS receive stopped, lookups will time out");
-            break;
-        }
-        if (n <= 0) continue;  // zero-length datagram: nothing to answer
-
-        // AAAA suppression BEFORE any SOCKS5 work: with no IPv6-capable
-        // upstream, a NOERROR/empty answer stops the OS from opening IPv6
-        // sockets that would otherwise be dropped or leak out natively.
-        if (p->aaaa_suppress.load() && n >= 12 &&
-            IsAaaaOnlyQuery(buf, (size_t)n)) {
-            std::vector<uint8_t> r = MakeEmptyDnsReply(buf, (size_t)n);
-            sendto(p->sock, reinterpret_cast<const char*>(r.data()),
-                   (int)r.size(), 0,
-                   reinterpret_cast<sockaddr*>(&client), cl);
-            stats->dns_ok.fetch_add(1);
-            continue;
-        }
-        if (p->budget.load() >= 64) continue;  // backpressure: let the app retry
-        std::vector<uint8_t> q(buf, buf + n);
-        std::thread(DnsQueryWorker, p, std::move(q), client, phone8, phone_port,
-                    auth, stats, log).detach();
-    }
-}
-
 // ------------------------------------------------- DNS over TCP (RFC 7766)
-// Fallback path (only used when the loopback proxy above is NOT active, e.g.
-// the proxy failed to bind): the app's UDP:53 query is relayed as a TCP DNS
-// exchange to the SAME server, through the phone's SOCKS5 CONNECT.
-//
-// §5.1: "the same server" is wrong when the app's resolver IS the phone (the
-// Wi-Fi Direct DHCP hands out 192.168.49.1 as DNS). The phone would then be
-// asked to CONNECT to itself on :53 and never answer. Redirect private /
-// phone-gateway targets to a public resolver, but keep the ORIGINAL address
-// as the reply's source so the app's socket still matches its query.
+// Application-level DNS: WinDivert captures the app's UDP:53 query and
+// relays it over SOCKS5 TCP DNS (RFC 7766) to a public resolver, then
+// synthesises a reply from the queried server's address.
+// The single default public resolver: the in-app fallback, the G0 egress
+// check and the first diagnostic candidate on both UIs read this constant.
+// Default resolver is defined once in dns_shared.h.
+
+// The resolver may be the phone gateway; redirect that case to a public
+// resolver while keeping the original address as the reply source.
 uint32_t PickDnsUpstream(uint32_t dst_net, uint32_t phone_net) {
-    if (dst_net == phone_net || IsBypassDst(dst_net)) return IpToNet("223.5.5.5");
+    if (dst_net == phone_net || IsBypassDst(dst_net))
+        return IpToNet(dns::kDefaultResolver);
     return dst_net;
 }
 
@@ -1460,142 +1442,75 @@ void DnsWorker(HANDLE divert, WD wd, std::string phone8, uint16_t phone_port,
                uint32_t app_ip_net,
                uint16_t app_port_net, uint32_t if_idx, uint32_t sub_if_idx,
                std::atomic<int>* dns_budget) {
-    dns_budget->fetch_add(1);
     int qlen = static_cast<int>(query.size());
     bool ok = false;
     std::vector<uint8_t> reply;
     do {
         if (qlen <= 0 || qlen > 4096) break;  // absurd query — drop
-        // beta0.4.2: serve repeated lookups from the app-internal cache. The
-        // loopback DnsProxy caches, but the DEFAULT app-level path did not:
-        // every duplicate query opened a NEW SOCKS5 TCP link to the phone,
-        // which under load caused a connection flood -> 15s CONNECT timeouts
-        // -> more retries -> cascade stall. A fresh hit is injected locally.
-        bool cached = false;
-        {
-            bool stale = false;
-            std::vector<uint8_t> creply;
-            if (DnsCacheLookup(&g_app_dns_cache, query, &creply, &stale) &&
-                !stale) {
-                reply = std::move(creply);
-                cached = true;
-                stats->dns_cache_hit.fetch_add(1);
-            }
-        }
-        if (!cached) {
-        // TCP DNS: 2-byte length prefix, then the message
-        std::vector<uint8_t> req(2 + query.size());
-        req[0] = static_cast<uint8_t>(qlen >> 8);
-        req[1] = static_cast<uint8_t>(qlen);
-        std::memcpy(req.data() + 2, query.data(), query.size());
-        // beta0.4.3: reuse a pooled link; a link the phone closed while idle
-        // fails its first use, so retire it and redial ONCE (same pattern as
-        // the loopback DnsQueryWorker that beta0.4.1 accidentally dropped).
+        // (cache hits are answered in the capture thread before this worker
+        // starts — see the DNS branch of MainLoop.)
+        // Pooled links are endpoint-keyed: a link dialed to resolver A is
+        // never handed to a query addressed to resolver B. A link the phone
+        // closed while idle fails its first use, so retire it and redial ONCE
+        // — and only when the failed attempt actually reused a pooled link.
+        // One cache miss costs at most one fresh dial, never two.
+        SOCKET s = DnsPoolTake(g_app_dns_pool.links, g_app_dns_pool.mtx,
+                               upstream_ip_net, dns_port_net);
+        bool pooled = (s != INVALID_SOCKET);
+        const auto dns_deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::seconds(20);
         for (int attempt = 0; attempt < 2 && !ok; ++attempt) {
-            SOCKET s = INVALID_SOCKET;
-            bool from_pool = false;
-            if (attempt == 0) {
-                std::lock_guard<std::mutex> lk(g_app_dns_pool.mtx);
-                if (!g_app_dns_pool.links.empty()) {
-                    s = g_app_dns_pool.links.back();
-                    g_app_dns_pool.links.pop_back();
-                    from_pool = true;
-                }
-            }
             if (s == INVALID_SOCKET) {
+                if (attempt > 0 && !pooled) break;  // fresh dial failed once
                 std::string err;
                 s = ExpSocks5TcpConnect(phone8, phone_port, auth,
                                         upstream_ip_net, dns_port_net, &err);
                 if (s == INVALID_SOCKET) {
                     stats->dns_up_connect_fail.fetch_add(1);
-                    continue;
+                    break;
                 }
                 if (attempt > 0) stats->dns_pool_redial_ok.fetch_add(1);
             }
-            DWORD tmo = 5000;
+            DWORD tmo = 1000;  // bound a single recv; the loop owns the deadline
             setsockopt(s, SOL_SOCKET, SO_RCVTIMEO,
                        reinterpret_cast<const char*>(&tmo), sizeof(tmo));
             setsockopt(s, SOL_SOCKET, SO_SNDTIMEO,
                        reinterpret_cast<const char*>(&tmo), sizeof(tmo));
-            bool good = SendAllRaw(s, req.data(), (int)req.size());
-            uint8_t lenb[2];
-            int rlen = 0;
+            int fail_stage = 0;
             std::vector<uint8_t> rbuf;
-            if (good) good = RecvAllRaw(s, lenb, 2);
-            if (good) {
-                rlen = (lenb[0] << 8) | lenb[1];
-                if (rlen <= 0 || rlen > 65535) good = false;
-            }
-            if (good) {
-                rbuf.resize((size_t)rlen);
-                good = RecvAllRaw(s, rbuf.data(), rlen);
-            }
-            if (!good) {
-                if (from_pool) stats->dns_pool_reuse_fail.fetch_add(1);
-                stats->dns_up_recv_fail.fetch_add(1);
+            if (!ExchangeDnsTcp(s, query, rbuf, &fail_stage, dns_deadline)) {
+                if (fail_stage == 1) stats->dns_up_send_fail.fetch_add(1);
+                else if (fail_stage == 3) stats->dns_up_proto_fail.fetch_add(1);
+                else stats->dns_up_recv_fail.fetch_add(1);
+                if (pooled) stats->dns_pool_reuse_fail.fetch_add(1);
                 closesocket(s);
-                continue;  // fresh dial on the next attempt
+                s = INVALID_SOCKET;
+                continue;  // one redial, only after a pooled-link failure
             }
             // healthy link: hand it back to the pool for reuse
-            {
-                std::lock_guard<std::mutex> lk(g_app_dns_pool.mtx);
-                if (g_app_dns_pool.links.size() < g_app_dns_pool.cap)
-                    g_app_dns_pool.links.push_back(s);
-                else
-                    closesocket(s);
-            }
+            DnsPoolReturn(g_app_dns_pool.links, g_app_dns_pool.mtx, g_app_dns_pool.cap,
+                          s, upstream_ip_net, dns_port_net);
             reply = std::move(rbuf);
             ok = true;   // reply ready; the enclosing do{} injects it below
         }
-        if (ok) DnsCacheStore(&g_app_dns_cache, query, reply);
-        }  // if (!cached)
-        // beta0.4.3: both a cache hit and a successful pooled exchange leave
+        if (ok) DnsCacheStore(&g_app_dns_cache, query, reply, upstream_ip_net);
         // a non-empty reply. If every dial/retry failed, do NOT inject an
         // empty datagram - drop the query and let the app's own resolver
         // retry (it will re-send the UDP query on its normal timer).
         if (reply.empty()) break;
         // rebuild the UDP datagram: it looks like it came from the DNS
         // server straight to the app's socket
-        size_t psz = sizeof(WINDIVERT_IPHDR) + sizeof(WINDIVERT_UDPHDR) +
-                     reply.size();
-        std::vector<uint8_t> pkt(psz, 0);
-        auto* iph = reinterpret_cast<WINDIVERT_IPHDR*>(pkt.data());
-        auto* udph = reinterpret_cast<WINDIVERT_UDPHDR*>(
-            pkt.data() + sizeof(WINDIVERT_IPHDR));
-        iph->Version = 4;
-        iph->HdrLength = sizeof(WINDIVERT_IPHDR) / 4;
-        iph->Length = htons(static_cast<uint16_t>(psz));
-        iph->TTL = 64;
-        iph->Protocol = IPPROTO_UDP;
-        iph->SrcAddr = reply_src_ip_net;   // the address the app queried
-        iph->DstAddr = app_ip_net;
-        udph->SrcPort = dns_port_net;
-        udph->DstPort = app_port_net;
-        udph->Length = htons(static_cast<uint16_t>(
-            sizeof(WINDIVERT_UDPHDR) + reply.size()));
-        std::memcpy(pkt.data() + sizeof(WINDIVERT_IPHDR) +
-                        sizeof(WINDIVERT_UDPHDR), reply.data(), reply.size());
-        WINDIVERT_ADDRESS addr{};
-        addr.Outbound = FALSE;
-        addr.Loopback = FALSE;
-        addr.Network.IfIdx = if_idx;
-        addr.Network.SubIfIdx = sub_if_idx;
-        wd.checksums(pkt.data(), (UINT)psz, &addr, 0);
-        ok = WdInject(divert, wd, pkt.data(), (UINT)psz, &addr, L"DNS reply",
-                      0, stats, log);
+        ok = InjectUdpReply(divert, wd, reply_src_ip_net, dns_port_net,
+                            app_ip_net, app_port_net, reply.data(),
+                            reply.size(), if_idx, sub_if_idx, stats, log,
+                            L"DNS reply");
     } while (false);
     if (ok) stats->dns_ok.fetch_add(1);
     else stats->dns_fail.fetch_add(1);
     dns_budget->fetch_sub(1);
 }
 
-// F03: ONE exit path for every TCP session — success, SOCKS5 failure, gate
-// timeout, engine stop. beta0.1.3 returned early from the CONNECT-failure
-// branch after closing the socket, leaving the session in tcp_reg.live with
-// a dead handle that Stop() later closed a second time (possibly after the
-// OS had recycled the number). Deregistration happens BEFORE the budget
 // decrement because Stop waits for budget==0 and only then tears down shared
-// state. `finalized` makes the whole sequence idempotent.
 void SessionFinalize(const std::shared_ptr<TcpSession>& s, TcpRegistry* reg,
                      const std::shared_ptr<EngineStats>& stats,
                      std::atomic<int>* budget) {
@@ -1618,79 +1533,113 @@ void TcpWorker(std::shared_ptr<TcpSession> s, NatEntry entry,
                uint64_t flow_id,
                std::function<void(const std::wstring&)> log,
                TcpRegistry* reg, std::shared_ptr<EngineStats> stats,
-               std::atomic<bool>* stop,
+               std::atomic<bool>* running,
                std::atomic<int>* budget) {
     std::wstring dstw = IpW(htonl(entry.orig_dst_ip)) + L":" +
                         std::to_wstring(entry.orig_dst_port);
-    // NOTE: this pointer is &Impl::running (true == engine RUNNING), despite
-    // the historical parameter name "stop".
-    if (!stop->load()) {
+    if (!running->load()) {
+        stats->dial_cancel.fetch_add(1);
         WarnLog(log, L"[exp] #" + std::to_wstring(flow_id) +
-            L" engine stopped -> cancelled (no CONNECT sent) -> " + dstw);
+            L" cancelled before dial (engine stopped) -> " + dstw, WarnCat::kConnect);
         s->want_reset.store(true);
         SessionFinalize(s, reg, stats, budget);
         return;
     }
-    // beta0.2.0 (ProxyBridge pb_relay.c connection_handler): ONE blocking
-    // SOCKS5 dial per accepted flow. No admission gate, no retry loop —
-    // both were exp inventions that turned congestion into a death spiral
-    // (0.1.7: 18.5s slot hold, cap collapse, 95 cancellations; 0.1.8/9:
-    // the same load serialised inside the phone instead). The application's
-    // own SYN retransmission is the retry: same ISN keeps the NAT mapping,
     // a new SYN starts a fresh flow. Failure = immediate RST to the app
-    // (ProxyBridge reset_close), so the app errors NOW and retries on its
     // own schedule instead of waiting out its 5s business timeout.
-    //
-    // beta0.2.1: ONE bounded retry for TRANSIENT failures only (the phone
-    // did not answer CONNECT within the window). Field beta0.2.0: 21
-    // failures, every one CONNECT_REPLY_MISSING at ~4000ms, while successes
-    // reached p95 3123ms — the phone was still working, just slower than
-    // the cutoff, and games (小黑盒) treat a dead connect as a session
-    // failure. An explicit refusal (CONNECT_REJECTED / refused TCP) is the
-    // phone's FINAL answer and is NOT retried. There is no gate any more,
-    // so a retry costs only its own thread — nothing else queues behind it.
     auto t0 = std::chrono::steady_clock::now();
     std::string err;
     ExpSocks5Timing tm{};
     uint32_t local_ip = 0;
     SOCKET r = INVALID_SOCKET;
-    // beta0.4.0: single blocking dial, NO retry loop. The control-plane recv
+    ExpConnectFail reason = ExpConnectFail::None;
     // timeout is now 15 s (exp_socks5.cpp), matching the phone's 15 s upstream
     // dial budget, so a slow-but-winnable dial is no longer RST at 6 s. A
-    // second attempt would only double a dead target's wait to ~30 s; the
-    // application's own SYN retransmission is the retry (same ISN keeps the
-    // NAT mapping, a fresh SYN starts a new flow), so the PC does not need to.
-    if (stop->load()) {
-        err.clear();
-        tm = ExpSocks5Timing{};
+    if (running->load()) {
         if (g_fast_handshake.load()) {
-            // beta0.4.9 A++: one-packet handshake, ~2 RTT shorter reflection arc.
             r = ExpSocks5TcpConnectFast(phone_ip, phone_port, auth,
                                         htonl(entry.orig_dst_ip),
                                         htons(entry.orig_dst_port), &err, &tm,
-                                        &local_ip);
+                                        &local_ip, &reason);
         } else {
             r = ExpSocks5TcpConnect(phone_ip, phone_port, auth,
                                     htonl(entry.orig_dst_ip),
                                     htons(entry.orig_dst_port), &err, &tm,
-                                    &local_ip);
+                                    &local_ip, &reason);
         }
+        if (r == INVALID_SOCKET) {
+            if (running->load()) {
+                switch (reason) {
+                    // Target-side: one destination failed; the link is fine.
+                    case ExpConnectFail::UpstreamTimeout:
+                        stats->fail_upstream_timeout.fetch_add(1); break;
+                    case ExpConnectFail::UpstreamRefused:
+                        stats->fail_upstream_refused.fetch_add(1); break;
+                    case ExpConnectFail::UpstreamUnreachable:
+                        stats->fail_upstream_unreachable.fetch_add(1); break;
+                    case ExpConnectFail::UpstreamGeneral:
+                        stats->fail_upstream_general.fetch_add(1); break;
+                    // Link-side: phone / proxy path failed.
+                    case ExpConnectFail::Auth:   stats->fail_auth.fetch_add(1); break;
+                    case ExpConnectFail::ReplyTimeout: stats->fail_timeout.fetch_add(1); break;
+                    case ExpConnectFail::ReplyEof:   stats->fail_eof.fetch_add(1); break;
+                    case ExpConnectFail::Protocol:   stats->fail_protocol.fetch_add(1); break;
+                    default:                         stats->fail_io.fetch_add(1); break;
+                }
+            }
+        }
+    } else {
+        stats->dial_cancel.fetch_add(1);
+        // A normal Stop is not an error: keep this in the detailed log only.
+        if (g_flow_log.load())
+            log(L"[exp] #" + std::to_wstring(flow_id) +
+                L" cancelled during dial (engine stopped) -> " + dstw);
+        s->want_reset.store(true);
+        SessionFinalize(s, reg, stats, budget);
+        return;
     }
     int dial_ms = static_cast<int>(std::chrono::duration_cast<
         std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
         .count());
 
     if (r == INVALID_SOCKET) {
-        stats->socks_fail.fetch_add(1);
-        WarnLog(log, L"[exp] #" + std::to_wstring(flow_id) + L" SOCKS5 CONNECT failed (" +
-            FromUtf8(err) + L", total " + std::to_wstring(dial_ms) +
-            L"ms | tcp " + std::to_wstring(tm.tcp_ms) +
-            L"ms / auth " + std::to_wstring(tm.auth_ms) +
-            L"ms / CONNECT " + std::to_wstring(tm.connect_ms) +
-            L"ms | local src " + IpW(local_ip) + L") -> " + dstw +
-            L" -> RST sent to app");
+        const bool cancelled = !running->load();
+        if (cancelled) {
+            stats->dial_cancel.fetch_add(1);  // reason switch above was skipped
+        } else {
+            stats->socks_fail.fetch_add(1);
+        }
+        const bool target_failure =
+            reason == ExpConnectFail::UpstreamTimeout ||
+            reason == ExpConnectFail::UpstreamRefused ||
+            reason == ExpConnectFail::UpstreamUnreachable ||
+            reason == ExpConnectFail::UpstreamGeneral;
+        const std::wstring detail = L"[exp] #" + std::to_wstring(flow_id) +
+            L" dial failed (" + FromUtf8(err) + L", total " +
+            std::to_wstring(dial_ms) + L"ms | tcp " +
+            std::to_wstring(tm.tcp_ms) + L"ms / auth " +
+            std::to_wstring(tm.auth_ms) + L"ms / CONNECT " +
+            std::to_wstring(tm.connect_ms) + L"ms | local src " +
+            IpW(local_ip) + L") -> " + dstw + L" -> RST sent to app";
+        if (cancelled || target_failure) {
+            // Counted and summarized in the periodic stats line. Detailed
+            // diagnostics still keep the exact reason and stage timings.
+            if (g_flow_log.load()) log(detail);
+        } else {
+            WarnLog(log, detail, WarnCat::kConnect);
+        }
         // ProxyBridge reset_close: fail FAST so the app reconnects instead of
         // waiting out its own 5 s timeout.
+        s->want_reset.store(true);
+        SessionFinalize(s, reg, stats, budget);
+        return;
+    }
+    // A Stop that ran while the dial was in flight must never see this
+    // session publish afterwards (it would start a second Pump pair against
+    // an already-closed client leg). Re-check under the single finalize path.
+    if (!running->load()) {
+        closesocket(r);
+        stats->dial_cancel.fetch_add(1);  // the dial succeeded; Stop cancelled it
         s->want_reset.store(true);
         SessionFinalize(s, reg, stats, budget);
         return;
@@ -1698,15 +1647,12 @@ void TcpWorker(std::shared_ptr<TcpSession> s, NatEntry entry,
     s->remote.store(r);
     stats->socks_ok.fetch_add(1);
     {
-        std::lock_guard<std::mutex> lk(stats->connect_ms_mtx);
-        if (stats->connect_ms.size() < 512)
-            stats->connect_ms.push_back(dial_ms);
+        stats->AddDial(dial_ms);
     }
     // ProxyBridge pb_relay.c:640-649, 704-718 / Tqk NoDelay: disable Nagle,
     // enlarge buffers, CLEAR the control-plane timeouts, enable keep-alive.
     ConfigureRelaySocket(s->client.load(), true);
     ConfigureRelaySocket(r, true);
-    s->start = t0;
     if (g_flow_log.load())
         log(L"[exp] #" + std::to_wstring(flow_id) + L" phone connected -> " +
             dstw + L" (CONNECT " + std::to_wstring(dial_ms) + L"ms)");
@@ -1717,53 +1663,18 @@ void TcpWorker(std::shared_ptr<TcpSession> s, NatEntry entry,
     uint64_t total_ms = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - t0).count());
+    // Close report keeps the measurable facts only (who, when, how much) —
+    // no app/phone close-blame classification.
     uint64_t up = s->up.load(), down = s->down.load();
-    int eof = s->first_eof.load();
-    int r0 = s->close_reason[0].load(), r1 = s->close_reason[1].load();
-    int e0 = s->close_err[0].load(), e1 = s->close_err[1].load();
-    if (r0 == kCloseReset) stats->close_rst_app.fetch_add(1);
-    if (r1 == kCloseReset) stats->close_rst_remote.fetch_add(1);
-    if (r0 == kCloseSendFail || r1 == kCloseSendFail)
-        stats->close_send_fail.fetch_add(1);
-    std::wstring why;
-    if (up == 0 && down == 0) {
-        stats->tcp_zero_close.fetch_add(1);
-        why = L"zero-byte, app or phone closed immediately";
-    } else if (eof == 1) {
-        stats->tcp_eof_remote.fetch_add(1);
-        why = L"phone closed first";
-    } else if (eof == 0) {
-        stats->tcp_eof_app.fetch_add(1);
-        if (up >= 300 && down < 100) {
-            stats->tcp_silent_target.fetch_add(1);
-            why = L"app closed first (target silent: no reply to request)";
-        } else {
-            why = L"app closed first";
-        }
-    } else {
-        why = L"both sides hard-closed";
-    }
-    // Structured close report requested by the architecture review: without
-    // the per-direction WSA error it is impossible to tell the phone, the
-    // remote server and the local reflection apart.
     if (g_flow_log.load())
     log(L"[exp] #" + std::to_wstring(flow_id) + L" TCP closed dst=" + dstw +
         L" CONNECT=" + std::to_wstring(dial_ms) + L"ms duration=" +
         std::to_wstring(total_ms) + L"ms up=" + HUMAN_BYTES(up) +
         L" down=" + HUMAN_BYTES(down));
-    if (g_flow_log.load())
-    log(L"[exp] #" + std::to_wstring(flow_id) + L"   APP->phone: " +
-        CloseReasonName(r0) + L" err=" + std::to_wstring(e0) + L" @" +
-        std::to_wstring(s->close_ms[0].load()) + L"ms | phone->APP: " +
-        CloseReasonName(r1) + L" err=" + std::to_wstring(e1) + L" @" +
-        std::to_wstring(s->close_ms[1].load()) + L"ms");
-    if (g_flow_log.load())
-    log(L"[exp] #" + std::to_wstring(flow_id) + L"   close: " + why);
     SessionFinalize(s, reg, stats, budget);
 }
 
 // -------------------------------------------------------------- UDP session
-// F01: the ASSOCIATE handshake is ASYNC. beta0.1.3 ran it inline inside the
 // WinDivert capture loop: the first datagram from a new source port blocked
 // every other packet — TCP SYNs, DNS, other UDP flows — for as long as the
 // phone took to answer (3-5s on a loaded ProxyServer), and the whole engine
@@ -1780,7 +1691,6 @@ struct UdpPending {
 struct UdpSession {
     std::atomic<int> state{kUdpInit};
     std::atomic<int> fails{0};
-    // beta0.1.8 (report §08): retry_at used to be a bare time_point written
     // by the associate worker and read by MainLoop WITHOUT a common lock —
     // a genuine C++ data race (torn read on the 64-bit tick count on
     // 32-bit builds, and undefined behaviour per the standard). It is now
@@ -1793,10 +1703,11 @@ struct UdpSession {
     uint32_t sub_if_idx = 0;
     std::chrono::steady_clock::time_point last;
     // Some relays put 0.0.0.0:0 in the reply's DST header. Remember the last
-    // destination we sent to so the injected reply can still carry a source
-    // endpoint the application socket will accept.
+    // destination we sent to (port stored in NETWORK order, exactly as the
+    // SOCKS5 header carries it) so the injected reply can still carry a
+    // source endpoint the application socket will accept.
     std::atomic<uint32_t> last_dst_ip{0};
-    std::atomic<uint32_t> last_dst_port{0};
+    std::atomic<uint32_t> last_dst_port_net{0};
     // first datagrams captured while the handshake is in flight (bounded)
     std::mutex q_mtx;
     std::vector<UdpPending> pending;
@@ -1804,7 +1715,6 @@ struct UdpSession {
 
 constexpr size_t kUdpPendingMax = 8;
 
-// The single decision that decides whether UDP lives or dies. beta0.1.5
 // treated EVERY n<=0 as fatal, so one fragmented / domain-ATYP / wrong-port
 // reply ended the session's receive thread permanently. Only a genuine
 // socket failure (-1) may end it; everything else skips one datagram.
@@ -1815,21 +1725,40 @@ UdpRecvDecision ClassifyUdpRecv(int n) {
     return UdpRecvDecision::kForward;
 }
 
+// Queue one datagram into a session's bounded pending queue (8 packets).
+// Returns false and counts one drop when the cap is reached; state selection
+// stays at the call site.
+static bool TryQueueUdpLocked(const std::shared_ptr<UdpSession>& sess,
+                              uint32_t dst_ip, uint16_t dst_port,
+                              const uint8_t* data, size_t dlen,
+                              const std::shared_ptr<EngineStats>& stats) {
+    std::lock_guard<std::mutex> plk(sess->q_mtx);
+    if (sess->pending.size() >= kUdpPendingMax) {
+        stats->udp_drop.fetch_add(1);
+        return false;
+    }
+    sess->pending.push_back(UdpPending{
+        dst_ip, dst_port,
+        std::vector<uint8_t>(data, data + dlen)});
+    return true;
+}
+
 void UdpRecvThread(HANDLE divert, WD wd, std::shared_ptr<UdpSession> sess,
                    std::atomic<int>* udp_budget,
                    std::shared_ptr<EngineStats> stats,
                    std::function<void(const std::wstring&)> log,
                    std::atomic<bool>* alive) {
     uint8_t payload[65535];
+    // SO_RCVTIMEO once per recv session (a rebuild creates a fresh socket):
+    // re-issuing the setsockopt on every recv iteration was pure syscall
+    // overhead on the hot path.
+    DWORD tmo = 1000;
+    setsockopt(sess->assoc.udp, SOL_SOCKET, SO_RCVTIMEO,
+               reinterpret_cast<const char*>(&tmo), sizeof(tmo));
     for (;;) {
         // Exits only on a REAL socket error, a dead ASSOCIATE control
         // connection, or engine shutdown — never on one bad datagram.
-        DWORD tmo = 1000;
-        setsockopt(sess->assoc.udp, SOL_SOCKET, SO_RCVTIMEO,
-                   reinterpret_cast<const char*>(&tmo), sizeof(tmo));
         // RFC 1928: closing the TCP control connection terminates the UDP
-        // association. beta0.1.5 never checked it, so a session silently
-        // became send-only — the field log froze at "回包 8" while "发送 9"
         // kept growing. Detect it and let the next datagram rebuild.
         if (!ExpSocks5UdpCtrlAlive(sess->assoc)) {
             stats->udp_assoc_dead.fetch_add(1);
@@ -1847,7 +1776,6 @@ void UdpRecvThread(HANDLE divert, WD wd, std::shared_ptr<UdpSession> sess,
         if (d == UdpRecvDecision::kExit) break;  // genuine socket failure
         if (d == UdpRecvDecision::kSkip) {
             // -2 short/empty, -3 foreign IP, -4 FRAG, -5 ATYP. Skip ONE
-            // datagram and keep receiving. beta0.1.5 killed the thread here.
             if (n < -1) stats->udp_reply_bad.fetch_add(1);
             continue;
         }
@@ -1855,39 +1783,15 @@ void UdpRecvThread(HANDLE divert, WD wd, std::shared_ptr<UdpSession> sess,
         // endpoint we last sent to, otherwise the app drops the reply.
         if (sip == 0) sip = sess->last_dst_ip.load();
         if (sport == 0)
-            sport = static_cast<uint16_t>(sess->last_dst_port.load());
+            sport = static_cast<uint16_t>(sess->last_dst_port_net.load());
         // Rebuild the UDP packet as if it came from the ORIGINAL destination
-        // and inject inbound so the app socket accepts it.
-        size_t psz = sizeof(WINDIVERT_IPHDR) + sizeof(WINDIVERT_UDPHDR) + n;
-        std::vector<uint8_t> pkt(psz, 0);
-        auto* iph = reinterpret_cast<WINDIVERT_IPHDR*>(pkt.data());
-        auto* udph = reinterpret_cast<WINDIVERT_UDPHDR*>(
-            pkt.data() + sizeof(WINDIVERT_IPHDR));
-        iph->Version = 4;
-        iph->HdrLength = sizeof(WINDIVERT_IPHDR) / 4;
-        iph->Length = htons(static_cast<uint16_t>(psz));
-        iph->TTL = 64;
-        iph->Protocol = IPPROTO_UDP;
-        iph->SrcAddr = sip;          // original remote (network order)
-        iph->DstAddr = sess->app_ip;
-        udph->SrcPort = sport;
-        udph->DstPort = sess->app_port;
-        udph->Length = htons(static_cast<uint16_t>(
-            sizeof(WINDIVERT_UDPHDR) + n));
-        std::memcpy(pkt.data() + sizeof(WINDIVERT_IPHDR) +
-                        sizeof(WINDIVERT_UDPHDR), payload, (size_t)n);
-        WINDIVERT_ADDRESS addr{};
-        addr.Outbound = FALSE;
-        addr.Loopback = FALSE;
-        addr.Network.IfIdx = sess->if_idx;
-        addr.Network.SubIfIdx = sess->sub_if_idx;
-        wd.checksums(pkt.data(), (UINT)psz, &addr, 0);
-        // beta0.1.7: the review asked for proof of the UDP REPLY leg.
-        // `udp_reply` used to be incremented only on a successful global
-        // injection, mixed with TCP reflection/DNS replies; split it out so
-        // "发送 N / 回包 N" can be read as a real UDP round-trip census.
-        if (WdInject(divert, wd, pkt.data(), (UINT)psz, &addr, L"UDP reply", 0,
-                     stats, log)) {
+        // and inject inbound so the app socket accepts it. udp_reply counts
+        // only successful injections so "发送 N / 回包 N" stays a real
+        // UDP round-trip census.
+        if (InjectUdpReply(divert, wd, sip, sport, sess->app_ip,
+                           sess->app_port, payload, (size_t)n,
+                           sess->if_idx, sess->sub_if_idx, stats, log,
+                           L"UDP reply")) {
             stats->udp_reply.fetch_add(1);
             stats->udp_inject_ok.fetch_add(1);
         } else {
@@ -1897,12 +1801,19 @@ void UdpRecvThread(HANDLE divert, WD wd, std::shared_ptr<UdpSession> sess,
     // Hand the session back to MainLoop for a fresh ASSOCIATE. Only while
     // the engine is alive — during Stop() a rebuild would outlive the driver.
     if (alive && alive->load()) {
-        sess->state.store(kUdpFailed);
+        // Serialized under q_mtx: close the old generation BEFORE marking
+        // Failed, so a rebuild started after the state flip can never race
+        // this close. MainLoop blocks on q_mtx while enqueueing and only
+        // then observes the new state.
+        {
+            std::lock_guard<std::mutex> plk(sess->q_mtx);
+            ExpSocks5UdpClose(&sess->assoc);  // sole owner during a rebuild
+            sess->state.store(kUdpFailed);
+        }
         sess->retry_at_ms.store(
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count() +
             200);
-        ExpSocks5UdpClose(&sess->assoc);  // sole owner during a rebuild
     }
     // During Stop() the engine already owns the close — never close twice.
     udp_budget->fetch_sub(1);
@@ -1943,6 +1854,7 @@ void UdpAssociateWorker(std::shared_ptr<UdpSession> sess, std::string phone8,
                 std::to_wstring(backoff_ms) + L"ms, retrying");
         }
         stats->udp_drop.fetch_add(1);
+        udp_budget->fetch_sub(1);  // release the submit-time slot
         return;
     }
     stats->udp_assoc_ok.fetch_add(1);
@@ -1955,21 +1867,25 @@ void UdpAssociateWorker(std::shared_ptr<UdpSession> sess, std::string phone8,
         sess->state.store(kUdpReady);
         q.swap(sess->pending);
     }
-    udp_budget->fetch_add(1);
-    std::thread(UdpRecvThread, divert, wd, sess, udp_budget, stats, log, stop)
-        .detach();
+    // Same-owner ordering: the handshake worker flushes the queued datagrams
+    // BEFORE the recv thread exists — queued packets can never race later
+    // direct sends, and the recv thread cannot close the assoc mid-flush.
     int flushed = 0;
     for (auto& p : q) {
         if (ExpSocks5UdpSend(sess->assoc, p.dst_ip, p.dst_port, p.data.data(),
                              static_cast<int>(p.data.size()))) {
             sess->last_dst_ip.store(p.dst_ip);
-            sess->last_dst_port.store(ntohs(p.dst_port));
+            sess->last_dst_port_net.store(p.dst_port);
             stats->udp_sent.fetch_add(1);
             ++flushed;
         } else {
             stats->udp_drop.fetch_add(1);
         }
     }
+    // The submit-time slot transfers to the recv thread, which releases it
+    // exactly once on exit — no re-acquire here.
+    std::thread(UdpRecvThread, divert, wd, sess, udp_budget, stats, log, stop)
+        .detach();
     if (g_flow_log.load())
     log(L"[exp] UDP session ready (" + std::to_wstring(ms) + L"ms) " +
         IpW(sess->app_ip) + L":" + std::to_wstring(ntohs(sess->app_port)) +
@@ -1977,23 +1893,6 @@ void UdpAssociateWorker(std::shared_ptr<UdpSession> sess, std::string phone8,
         std::to_wstring(q.size()) + L"; capture thread not blocked");
 }
 
-// ---------------------------------------------------- DNS adapter backup
-// With Wi-Fi Direct as the ONLY uplink, the adapter often has no (or a
-// phone-gateway) DNS server. Name resolution then dies before any packet
-// is emitted — the root cause of the "路由黑洞" browser symptom. We set
-// public DNS on the phone-facing adapter for the session and restore the
-// original configuration on Stop.
-struct DnsBackup {
-    std::wstring ifname;                 // adapter friendly name
-    std::vector<std::wstring> servers;   // original DNS servers (may be empty)
-    // §5.3: whether the adapter got its addressing from DHCP. Restoring a
-    // DHCP adapter with "set dns static" silently converted its DNS mode;
-    // that is a configuration change the user never asked for.
-    bool dhcp = false;
-    bool changed = false;
-};
-
-// §4.4 / §7 ROUTE_SNAPSHOT: a leftover LinkHelm-IwIP / Wintun adapter can
 // still own a default route and pollute EXP's baseline. Report it READ-ONLY —
 // EXP must never disable, rename or re-route the user's adapters.
 std::wstring FindLegacyTunAdapter() {
@@ -2015,29 +1914,12 @@ std::wstring FindLegacyTunAdapter() {
 }
 
 bool RunNetsh(const std::wstring& args) {
-    std::wstring cmd = L"netsh.exe " + args;
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    PROCESS_INFORMATION pi{};
-    std::vector<wchar_t> buf(cmd.begin(), cmd.end());
-    buf.push_back(L'\0');
-    BOOL ok = CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE,
-                             CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
-    if (!ok) return false;
-    if (WaitForSingleObject(pi.hProcess, 8000) == WAIT_TIMEOUT) {
-        // §5.3: a timed-out netsh must not keep running in the background and
-        // apply its change AFTER we already reported failure.
-        TerminateProcess(pi.hProcess, 1);
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-        return false;
-    }
+    // Shared non-core executor (net_control.cpp): 8s bounded drain, the
+    // process is terminated on overrun so it cannot apply its change after
+    // we reported failure, and the exit code decides success.
     DWORD code = 1;
-    GetExitCodeProcess(pi.hProcess, &code);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
+    if (!RunChild(L"netsh.exe " + args, false, 8000, nullptr, &code))
+        return false;
     return code == 0;
 }
 
@@ -2090,68 +1972,7 @@ bool EnsureFirewallInboundRule(std::wstring* detail) {
     return ok;
 }
 
-// Find the adapter whose DEFAULT GATEWAY is the phone (Wi-Fi Direct GO) and
-// back up its DNS list. The PC's own address on that adapter is 192.168.49.x,
-// NOT the phone's 192.168.49.1 — matching by unicast IP never fired before,
-// which is why DNS was never overridden and name resolution died.
-bool BackupAdapterDns(const std::string& phone8, DnsBackup* out) {
-    ULONG sz = 16 * 1024;
-    std::vector<uint8_t> buf;
-    for (int tries = 0; tries < 3; ++tries) {
-        buf.resize(sz);
-        ULONG r = GetAdaptersAddresses(AF_INET, GAA_FLAG_INCLUDE_GATEWAYS,
-                                       nullptr,
-                                       reinterpret_cast<IP_ADAPTER_ADDRESSES*>(
-                                           buf.data()), &sz);
-        if (r == ERROR_SUCCESS) break;
-        if (r == ERROR_BUFFER_OVERFLOW) continue;
-        return false;
-    }
-    auto* ad = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
-    for (; ad; ad = ad->Next) {
-        bool gw_match = false;
-        for (auto* ga = ad->FirstGatewayAddress; ga; ga = ga->Next) {
-            if (!ga->Address.lpSockaddr) continue;
-            char ip[64] = "";
-            if (getnameinfo(ga->Address.lpSockaddr, ga->Address.iSockaddrLength,
-                            ip, sizeof(ip), nullptr, 0, NI_NUMERICHOST) == 0 &&
-                phone8 == ip) {
-                gw_match = true;
-                break;
-            }
-        }
-        if (!gw_match) continue;
-        out->ifname = std::wstring(ad->FriendlyName);
-        out->dhcp = (ad->Flags & IP_ADAPTER_DHCP_ENABLED) != 0;
-        for (auto* ds = ad->FirstDnsServerAddress; ds; ds = ds->Next) {
-            if (!ds->Address.lpSockaddr) continue;
-            wchar_t w[64] = L"";
-            sockaddr_in* a =
-                reinterpret_cast<sockaddr_in*>(ds->Address.lpSockaddr);
-            InetNtopW(AF_INET, &a->sin_addr, w, 64);
-            out->servers.push_back(w);
-        }
-        return true;
-    }
-    return false;
-}
-
-// A private DNS server (typically the phone/ICS gateway itself) cannot
-// reliably answer through the SOCKS5 CONNECT path — the phone would connect
-// to itself. Only a public resolver is considered usable here.
-bool HasPublicDns(const DnsBackup& b) {
-    for (const auto& s : b.servers) {
-        unsigned o1 = 0;
-        swscanf(s.c_str(), L"%u", &o1);
-        if (o1 != 10 && o1 != 127 && o1 != 172 && o1 != 192 && o1 != 169)
-            return true;
-    }
-    return false;
-}
-
-// beta0.1.3: half-route helpers REMOVED. The architecture review is
 // explicit — a WinDivert NETWORK-layer redirector does NOT need
-// 0.0.0.0/1 / 128.0.0.0/1. On the test machine they failed to install yet
 // WinDivert still captured 30+ flows (two default routes already existed).
 // Installing them only risked the very "路由黑洞" the EXP branch set out to
 // eliminate. Nothing in this file mutates the system route table now.
@@ -2193,44 +2014,24 @@ struct ExpEngine::Impl {
     std::shared_ptr<EngineStats> stats{new EngineStats()};
     TcpRegistry tcp_reg;
 
-    // Diagnostic only. beta0.1.2 used this flag to install 0/1 + 128/1
-    // half-routes and to allow UDP fail-open — both were wrong: the routes
-    // never installed (log "半默认路由添加失败 err 0") yet WinDivert still
-    // captured 30+ flows, and fail-open leaked traffic onto the native
-    // uplink (egress IP flapping). beta0.1.3 NEVER touches the route table
-    // and NEVER passes a packet through unproxied.
-    bool phone_only_uplink = true;
-    DWORD uplink_if = 0;
-
-    // exp_policy.ini switches; defaults reproduce beta0.1.6 behaviour.
     ExpPolicy policy;
 
     // F05: STARTING → RUNNING → FAULTED / STOPPED. "UI says 已连接" must never
-    // outlive the capture thread: a dead WinDivertRecv used to break out of
-    // MainLoop silently while the UI still showed a healthy tunnel.
     enum EngineState { kStarting = 0, kRunning = 1, kFaulted = 2, kStopped = 3 };
     std::atomic<int> state{kStarting};
     std::atomic<bool> dns_remap_logged{false};
-    std::wstring last_fatal;
-    std::mutex fatal_mtx;
 
     void SetFault(const std::wstring& why) {
-        {
-            std::lock_guard<std::mutex> lk(fatal_mtx);
-            last_fatal = why;
-        }
         state.store(kFaulted);
         log(L"[exp] ENGINE_FAULT state=FAULTED reason=" + why +
             L"(capture thread stopped, other threads exiting)");
         status(L"FAULTED: " + why + L"(disconnect and reconnect)");
     }
 
-    // beta0.4.1: return true if this outbound flow's owning process is on the
     // anti-cheat direct denylist. Verdict is cached per (proto, local port)
     // with a short TTL so the OS table is not enumerated on every packet.
     // Returns true if the flow's owning process is on the ACE/Guard denylist.
     // Pure name lookup now: the ROUTING decision (relay vs native) is made by
-    // the caller per relay_mode. beta0.4.8.
     bool IsListedProcess(bool is_tcp, uint32_t src_ip, uint16_t sport,
                          uint32_t dst_ip, uint16_t dport,
                          std::wstring* hit_name) {
@@ -2276,27 +2077,13 @@ struct ExpEngine::Impl {
     uint16_t phone_port_h = 8080;  // host order, for the liveness watchdog probe
     uint32_t phone_net = 0;   // network order, for precise loop avoidance
 
-    // beta0.4.1: anti-cheat direct bypass decision cache. Walking the OS
     // TCP/UDP table per packet is expensive; cache the verdict per local port
     // for a short TTL. Key = (protocol<<16 | local_port host order).
     struct DirectVerdict { bool direct = false; uint64_t expire_ms = 0; };
     std::mutex direct_mtx;
     std::unordered_map<uint32_t, DirectVerdict> direct_cache;
 
-    // DNS adapter override (set on Start, restored on Stop)
-    DnsBackup dns_backup;
-    // beta0.1.8: true only when the loopback DNS proxy is bound AND the
-    // adapter was successfully pointed at it. When false the engine is
-    // DEGRADED for name resolution and says so explicitly (report §06) —
-    // the old code silently claimed "the WinDivert fallback will handle it"
-    // while the filter made that fallback unreachable.
-    bool dns_ready = false;
-    // loopback DNS proxy (127.0.0.1:53) — relays queries over SOCKS5
-    DnsProxy dnsproxy;
-    std::thread dnsproxy_thr;
-
     std::thread main_thr, accept_thr, expire_thr, liveness_thr;
-    // beta0.5.0 phone-liveness watchdog state. Only the liveness thread
     // writes strikes; the atomic flag makes the teardown decision one-shot.
     std::atomic<int> liveness_strikes{0};
     std::atomic<bool> phone_lost_reported{false};
@@ -2315,36 +2102,53 @@ void ExpEngine::Impl::AcceptLoop() {
         FD_SET(listener, &r);
         timeval tv{0, 300 * 1000};
         int ret = select(0, &r, nullptr, nullptr, &tv);
-        if (ret <= 0) continue;
+        if (ret == 0) continue;                 // quiet timeout — normal
+        if (ret < 0) {                          // real error: do not spin
+            if (!running.load() || listener == INVALID_SOCKET)
+                break;                          // Stop closed the listener
+            WarnLog(log, L"[exp] listener select failed (WSA " +
+                std::to_wstring(WSAGetLastError()) + L"), backing off",
+                WarnCat::kConnect);
+            Sleep(100);
+            continue;
+        }
         sockaddr_in ca{};
         int cl = sizeof(ca);
         SOCKET cs = accept(listener, reinterpret_cast<sockaddr*>(&ca), &cl);
-        if (cs == INVALID_SOCKET) continue;
-        if (tcp_budget.load() >= 400) {
-            WarnLog(log, L"[exp] TCP session cap 400 reached, refusing new flow (backpressure)");
-            closesocket(cs);
-            continue;
+        if (cs == INVALID_SOCKET) {
+            if (!running.load() || listener == INVALID_SOCKET) break;
+            continue;                           // transient accept error
         }
-        // The reflected connection's remote endpoint == (orig_dst_ip,
-        // app_port) — exactly the NAT key we inserted at SYN time.
+        // Validate the NAT mapping BEFORE admission (P0): acquiring a budget
+        // slot for a flow we are about to refuse would leak the slot — each
+        // NAT miss must never leave a permanently occupied slot behind.
         NatKey key{ntohl(ca.sin_addr.s_addr), ntohs(ca.sin_port)};
         NatEntry entry;
+        bool nat_miss = false;
         {
             std::lock_guard<std::mutex> lk(nat_mtx);
             auto it = nat.find(key);
             if (it == nat.end()) {
-                WarnLog(log, L"[exp] no NAT entry, connection refused (forged/stale reflected flow)");
-                closesocket(cs);
-                continue;
+                nat_miss = true;
+            } else {
+                entry = it->second;
+                entry.last = std::chrono::steady_clock::now();
             }
-            entry = it->second;
-            entry.last = std::chrono::steady_clock::now();
         }
-        tcp_budget.fetch_add(1);
+        if (nat_miss) {
+            WarnLog(log, L"[exp] no NAT entry, connection refused (forged/stale reflected flow)", WarnCat::kNat);
+            closesocket(cs);
+            continue;
+        }
+        if (!relay::TryAcquireBudget(tcp_budget, relay::kTcpSessionCap)) {
+            stats->dial_reject.fetch_add(1);
+            WarnLog(log, L"[exp] TCP session cap 400 reached, refusing new flow (backpressure)", WarnCat::kConnect);
+            closesocket(cs);
+            continue;
+        }
         auto s = std::make_shared<TcpSession>();
         s->client.store(cs);
-        s->budget = &tcp_budget;
-        s->flow_id = entry.flow_id;   // beta0.2.3: NAT-mapping ownership
+        s->flow_id = entry.flow_id;   // NAT-mapping ownership
         uint64_t flow_id = entry.flow_id;
         {
             std::lock_guard<std::mutex> lk(tcp_reg.mtx);
@@ -2354,11 +2158,11 @@ void ExpEngine::Impl::AcceptLoop() {
                     flow_id, log, &tcp_reg, stats, &running,
                     &tcp_budget).detach();
     }
-    closesocket(listener);
-    listener = INVALID_SOCKET;
+    // The listener has exactly ONE close owner: Stop(). Closing it here as
+    // well would double-close the handle value, which Windows may already
+    // have reissued to an unrelated socket.
 }
 
-// beta0.1.5 — INDEPENDENT evidence of full TCP takeover.
 //
 // The engine's own "未代理泄漏 0" is self-referential: it only counts packets
 // WinDivert actually handed us. A packet that never matched the capture
@@ -2381,20 +2185,23 @@ void ExpEngine::Impl::AuditTcpTakeover() {
         return;
     const DWORD self = GetCurrentProcessId();
     uint64_t total = 0, managed = 0, unmanaged = 0;
+    // Mode 0 relays everyone: the process classification would never be
+    // consumed, so skip the name query entirely on the default path.
+    const bool classify = policy.relay_mode != 0;
+    const bool want_detail = g_flow_log.load();
     std::wstring detail;
     for (DWORD i = 0; i < tbl->dwNumEntries; ++i) {
         const MIB_TCPROW_OWNER_PID& r = tbl->table[i];
         if (r.dwState != MIB_TCP_STATE_ESTAB) continue;
         if (r.dwOwningPid == self) continue;   // our own relay/control sockets
-        // beta0.4.8: native-direct flows intentionally bypass our NAT and are
         // NOT leaks. Under mode 1 (default) these are the NON-listed processes;
         // under legacy mode 2 they are the listed ones. Exclude them from the
         // audit so "unmanaged (expected 0)" stays meaningful.
-        bool listed = anticheat::IsDirectProcess(r.dwOwningPid);
-        bool native_direct = (policy.relay_mode == 1) ? !listed
-                           : (policy.relay_mode == 2) ? listed
-                           : false;  // mode 0: everyone relayed, no exclusion
-        if (native_direct) continue;
+        if (classify) {
+            bool listed = anticheat::IsDirectProcess(r.dwOwningPid);
+            bool native_direct = (policy.relay_mode == 1) ? !listed : listed;
+            if (native_direct) continue;
+        }
         uint32_t remote_net = static_cast<uint32_t>(r.dwRemoteAddr);
         if (IsBypassDst(remote_net)) continue;  // LAN / multicast / loopback
         ++total;
@@ -2407,7 +2214,7 @@ void ExpEngine::Impl::AuditTcpTakeover() {
         }
         if (found) { ++managed; continue; }
         ++unmanaged;
-        if (unmanaged <= 3) {
+        if (want_detail && unmanaged <= 3) {
             in_addr a;
             a.s_addr = remote_net;
             char ip[32] = "";
@@ -2420,18 +2227,15 @@ void ExpEngine::Impl::AuditTcpTakeover() {
     stats->audit_total.store(total);
     stats->audit_managed.store(managed);
     stats->audit_unmanaged.store(unmanaged);
-    if (unmanaged > 0) {
-        if (g_flow_log.load())
-        log(L"[exp] takeover audit: local public TCP established " +
-            std::to_wstring(total) + L" flows | via engine " +
-            std::to_wstring(managed) + L" flows | unmanaged " +
-            std::to_wstring(unmanaged) +
+    if (!want_detail) return;
+    std::wstring line = L"[exp] takeover audit: local public TCP established " +
+        std::to_wstring(total) + L" flows | via engine " +
+        std::to_wstring(managed) + L" flows | ";
+    if (unmanaged > 0)
+        log(line + L"unmanaged " + std::to_wstring(unmanaged) +
             L" flows -> direct egress, IP differs from phone: " + detail);
-    } else {
-        if (g_flow_log.load())
-        log(L"[exp] takeover audit: local public TCP established " +
-            std::to_wstring(total) + L" flows | all via engine (unmanaged 0)");
-    }
+    else
+        log(line + L"all via engine (unmanaged 0)");
 }
 
 void ExpEngine::Impl::ExpireLoop() {
@@ -2442,11 +2246,9 @@ void ExpEngine::Impl::ExpireLoop() {
         if (!running.load()) break;
         ++ticks;
         auto now = std::chrono::steady_clock::now();
-        // beta0.2.3: flow ids whose relay session is STILL ALIVE. Their NAT
         // mappings must never be erased by the idle clock: ProxyBridge
         // pb_conntrack keeps a conntrack entry for the lifetime of the
         // CONNECTION it backs, not for "30 seconds without packets".
-        // The beta0.2.1 field log proved the 30s idle erase was killing
         // live browser keep-alive connections: the audit reported
         // "未代理 5-7" with EXACTLY the targets of the 91-second proxied
         // flows, 87 packets were dropped fail-closed (their sockets stayed
@@ -2504,8 +2306,7 @@ void ExpEngine::Impl::ExpireLoop() {
             // bottleneck is the phone SOCKS5 server, not the local relay.
             int p50 = 0, p95 = 0, cmax = 0;
             {
-                std::lock_guard<std::mutex> lk(stats->connect_ms_mtx);
-                std::vector<int> v(stats->connect_ms);
+                std::vector<int> v = stats->CopyDial();
                 if (!v.empty()) {
                     std::sort(v.begin(), v.end());
                     p50 = v[v.size() / 2];
@@ -2513,101 +2314,103 @@ void ExpEngine::Impl::ExpireLoop() {
                     cmax = v.back();
                 }
             }
+            // One prefix for both log modes; detailed mode only appends fields.
+            const uint64_t upstream_fail =
+                stats->fail_upstream_timeout.load() +
+                stats->fail_upstream_refused.load() +
+                stats->fail_upstream_unreachable.load() +
+                stats->fail_upstream_general.load();
+            const uint64_t proxy_error =
+                stats->fail_auth.load() + stats->fail_timeout.load() +
+                stats->fail_eof.load() + stats->fail_protocol.load() +
+                stats->fail_io.load() + stats->fail_rejected.load();
+            std::wstring line = L"[exp] stats[" + std::wstring(st) +
+                L"]: TCP slots=" + std::to_wstring(tcp_budget.load()) +
+                L" | connected=" + std::to_wstring(stats->socks_ok.load()) +
+                L" | upstream_fail=" + std::to_wstring(upstream_fail) +
+                L" | cancelled=" + std::to_wstring(stats->dial_cancel.load()) +
+                L" | proxy_error=" + std::to_wstring(proxy_error) +
+                L" | admission_reject=" + std::to_wstring(stats->dial_reject.load()) +
+                L" | DNS ok=" + std::to_wstring(stats->dns_ok.load()) +
+                L" fail=" + std::to_wstring(stats->dns_fail.load());
             if (!g_flow_log.load()) {
-                log(L"[exp] stats[" + std::wstring(st) + L"]: TCP " +
-                    std::to_wstring(tcp_budget.load()) + L" active | ok " +
-                    std::to_wstring(stats->socks_ok.load()) + L" fail " +
-                    std::to_wstring(stats->socks_fail.load()) +
-                    L" | DNS ok " + std::to_wstring(stats->dns_ok.load()) +
-                    L" fail " + std::to_wstring(stats->dns_fail.load()) +
-                    L" | app-closed " + std::to_wstring(stats->tcp_eof_app.load()) +
-                    L" phone-closed " + std::to_wstring(stats->tcp_eof_remote.load()) +
-                    L" zero-byte " + std::to_wstring(stats->tcp_zero_close.load()) +
-                    L" silent-target " + std::to_wstring(stats->tcp_silent_target.load()) +
-                    L" | CONNECT p50 " + std::to_wstring(p50) +
-                    L"ms p95 " + std::to_wstring(p95) + L"ms" +
-                    L" | UDP ready " + std::to_wstring(stats->udp_assoc_ok.load()) +
-                    L" fail " + std::to_wstring(stats->udp_assoc_fail.load()) +
-                    L" | leak " + std::to_wstring(stats->leak.load()) +
-                    L" orphan-drop " + std::to_wstring(stats->nat_orphan_drop.load()));
+                static const StatField kBrief[] = {
+                    {L" | UDP ready ", &EngineStats::udp_assoc_ok},
+                    {L" fail ", &EngineStats::udp_assoc_fail},
+                    {L" | leak ", &EngineStats::leak},
+                    {L" orphan-drop ", &EngineStats::nat_orphan_drop},
+                };
+                log(AppendFields(std::move(line), *stats, kBrief,
+                                 std::size(kBrief)));
             } else {
-                log(L"[exp] stats[" + std::wstring(st) + L"]: TCP active " +
-                    std::to_wstring(tcp_budget.load()) +
-                    L" | ok " + std::to_wstring(stats->socks_ok.load()) +
-                    L" fail " + std::to_wstring(stats->socks_fail.load()) +
-                    L" retry " + std::to_wstring(stats->connect_retry.load()) +
-                    L" retry ok " + std::to_wstring(stats->connect_retry_ok.load()) +
-                    L" | tx" + HUMAN_BYTES(stats->bytes_up.load()) +
-                    L" rx" + HUMAN_BYTES(stats->bytes_down.load()) +
-                    L" | captured " + std::to_wstring(stats->recv_ok.load()) +
-                    L" recv-err " + std::to_wstring(stats->recv_err.load()) +
-                    L" | inject ok " + std::to_wstring(stats->inject_ok.load()) +
-                    L" fail " + std::to_wstring(stats->inject_fail.load()) +
-                    L" | DNS ok " + std::to_wstring(stats->dns_ok.load()) +
-                    L" fail " + std::to_wstring(stats->dns_fail.load()) +
-                    L" | UDP ready " + std::to_wstring(stats->udp_assoc_ok.load()) +
-                    L" handshake-fail " + std::to_wstring(stats->udp_assoc_fail.load()) +
-                    L" sent " + std::to_wstring(stats->udp_sent.load()) +
-                    L" replies " + std::to_wstring(stats->udp_reply.load()) +
-                    L" dropped " + std::to_wstring(stats->udp_drop.load()) +
-                    L" malformed-skip " + std::to_wstring(stats->udp_reply_bad.load()) +
-                    L" session rebuilt " + std::to_wstring(stats->udp_assoc_dead.load()) +
-                    L" | UDP443 proxied " + std::to_wstring(stats->udp443_seen.load()) +
-                    L" | NAT collision " + std::to_wstring(stats->nat_collision.load()) +
-                    L" | DNS pool reuse fail " +
-                    std::to_wstring(stats->dns_pool_reuse_fail.load()) +
-                    L" redial ok " + std::to_wstring(stats->dns_pool_redial_ok.load()) +
-                    L" cache hit " + std::to_wstring(stats->dns_cache_hit.load()) +
-                    L" stale served " + std::to_wstring(stats->dns_stale_served.load()) +
-                    L" loopback reset " + std::to_wstring(stats->dns_loop_reset.load()) +
-                    L" recv-fatal " + std::to_wstring(stats->dns_loop_fatal.load()) +
-                    L" | DNS upstream unreachable " +
-                    std::to_wstring(stats->dns_up_connect_fail.load()) +
-                    L" send-fail " + std::to_wstring(stats->dns_up_send_fail.load()) +
-                    L" recv-fail " + std::to_wstring(stats->dns_up_recv_fail.load()) +
-                    L" | IPv6 blocked " + std::to_wstring(stats->ipv6_drop.load()) +
-                    L" | UDP captured " + std::to_wstring(stats->udp_capture.load()) +
-                    L" LAN " + std::to_wstring(stats->udp_lan_pass.load()) +
-                    L" proxied " + std::to_wstring(stats->udp_proxy.load()) +
-                    L" | CONNECT p50 " + std::to_wstring(p50) +
-                    L" p95 " + std::to_wstring(p95) +
-                    L" max " + std::to_wstring(cmax) + L"ms" +
-                    L" | zero-byte close " + std::to_wstring(stats->tcp_zero_close.load()) +
-                    L" phone-closed " + std::to_wstring(stats->tcp_eof_remote.load()) +
-                    L" app-closed " + std::to_wstring(stats->tcp_eof_app.load()) +
-                    L" silent-target " + std::to_wstring(stats->tcp_silent_target.load()) +
-                    L" RST(app/phone) " + std::to_wstring(stats->close_rst_app.load()) +
-                    L"/" + std::to_wstring(stats->close_rst_remote.load()) +
-                    L" write-fail " + std::to_wstring(stats->close_send_fail.load()) +
-                    L" | UDP inject " + std::to_wstring(stats->udp_inject_ok.load()) +
-                    L"/fail " + std::to_wstring(stats->udp_inject_fail.load()) +
-                    L" | SYN reset " + std::to_wstring(stats->nat_syn_reset.load()) +
-                    L" SYN retransmit " + std::to_wstring(stats->nat_syn_retransmit.load()) +
-                    L" FIN/RST retired " + std::to_wstring(stats->nat_fin_retire.load()) +
-                    L" orphan-drop " + std::to_wstring(stats->nat_orphan_drop.load()) +
-                    L" proxy endpoint bypass " + std::to_wstring(stats->endpoint_bypass.load()) +
-                    L" | blocked " + std::to_wstring(stats->blocked.load()) +
-                    L" | DNS state " +
-                    (!policy.system_dns_proxy
-                         ? L"app-level (system DNS untouched)"
-                         : (dns_ready ? L"legacy (127.0.0.1:53)"
-                                      : L"degraded (WinDivert interception)")) +
-                    L" | anti-cheat direct " +
-                    std::to_wstring(stats->anticheat_direct_flows.load()) +
-                    L" flows/" + std::to_wstring(stats->anticheat_direct_packets.load()) +
-                    L" pkts" +
-                    L" | leak " + std::to_wstring(stats->leak.load()) +
-                    L" (expected 0) | takeover audit via engine " +
-                    std::to_wstring(stats->audit_managed.load()) + L"/" +
-                    std::to_wstring(stats->audit_total.load()) +
-                    L" unmanaged " + std::to_wstring(stats->audit_unmanaged.load()) +
-                    L"(expected 0)");
+                line += L" | reasons: up-timeout=" +
+                    std::to_wstring(stats->fail_upstream_timeout.load()) +
+                    L" up-refused=" + std::to_wstring(stats->fail_upstream_refused.load()) +
+                    L" up-unreachable=" + std::to_wstring(stats->fail_upstream_unreachable.load()) +
+                    L" up-other=" + std::to_wstring(stats->fail_upstream_general.load()) +
+                    L" auth=" + std::to_wstring(stats->fail_auth.load()) +
+                    L" timeout=" + std::to_wstring(stats->fail_timeout.load()) +
+                    L" eof=" + std::to_wstring(stats->fail_eof.load()) +
+                    L" protocol=" + std::to_wstring(stats->fail_protocol.load()) +
+                    L" io=" + std::to_wstring(stats->fail_io.load()) +
+                    L" | dial p50=" + std::to_wstring(p50) +
+                    L"ms p95=" + std::to_wstring(p95) + L"ms";
+                static const StatField kV1[] = {
+                    {L" | captured ", &EngineStats::recv_ok},
+                    {L" recv-err ", &EngineStats::recv_err},
+                    {L" | inject ok ", &EngineStats::inject_ok},
+                    {L" fail ", &EngineStats::inject_fail},
+                    {L" | UDP ready ", &EngineStats::udp_assoc_ok},
+                    {L" handshake-fail ", &EngineStats::udp_assoc_fail},
+                    {L" sent ", &EngineStats::udp_sent},
+                    {L" replies ", &EngineStats::udp_reply},
+                    {L" dropped ", &EngineStats::udp_drop},
+                    {L" malformed-skip ", &EngineStats::udp_reply_bad},
+                    {L" session rebuilt ", &EngineStats::udp_assoc_dead},
+                    {L" | UDP443 proxied ", &EngineStats::udp443_seen},
+                    {L" | NAT collision ", &EngineStats::nat_collision},
+                    {L" | DNS pool reuse fail ", &EngineStats::dns_pool_reuse_fail},
+                    {L" redial ok ", &EngineStats::dns_pool_redial_ok},
+                    {L" cache hit ", &EngineStats::dns_cache_hit},
+                    {L" admit-reject ", &EngineStats::dns_admit_reject},
+                    {L" | DNS upstream unreachable ", &EngineStats::dns_up_connect_fail},
+                    {L" send-fail ", &EngineStats::dns_up_send_fail},
+                    {L" recv-fail ", &EngineStats::dns_up_recv_fail},
+                    {L" proto-fail ", &EngineStats::dns_up_proto_fail},
+                    {L" | IPv6 blocked ", &EngineStats::ipv6_drop},
+                    {L" | UDP captured ", &EngineStats::udp_capture},
+                    {L" LAN ", &EngineStats::udp_lan_pass},
+                    {L" proxied ", &EngineStats::udp_proxy},
+                };
+                static const StatField kV2[] = {
+                    {L" | UDP inject ", &EngineStats::udp_inject_ok},
+                    {L"/fail ", &EngineStats::udp_inject_fail},
+                    {L" | SYN reset ", &EngineStats::nat_syn_reset},
+                    {L" SYN retransmit ", &EngineStats::nat_syn_retransmit},
+                    {L" FIN/RST retired ", &EngineStats::nat_fin_retire},
+                    {L" orphan-drop ", &EngineStats::nat_orphan_drop},
+                    {L" proxy endpoint bypass ", &EngineStats::endpoint_bypass},
+                    {L" | blocked ", &EngineStats::blocked},
+                    {L" | anti-cheat direct ", &EngineStats::anticheat_direct_flows},
+                    {L" flows/", &EngineStats::anticheat_direct_packets},
+                    {L" | leak ", &EngineStats::leak},
+                    {L" (expected 0) | takeover audit via engine ",
+                        &EngineStats::audit_managed},
+                    {L"/", &EngineStats::audit_total},
+                    {L" unmanaged ", &EngineStats::audit_unmanaged},
+                };
+                line += L" | tx" + HUMAN_BYTES(stats->bytes_up.load()) +
+                        L" rx" + HUMAN_BYTES(stats->bytes_down.load());
+                line = AppendFields(std::move(line), *stats, kV1,
+                                    std::size(kV1));
+                line += L" | dial max " + std::to_wstring(cmax) + L"ms";
+                log(AppendFields(std::move(line), *stats, kV2,
+                                 std::size(kV2)) + L"(expected 0)");
             }
         }
     }
 }
 
-// beta0.5.0 phone-liveness watchdog.
 //
 // The PC has NO second Internet egress — everything rides the phone. When the
 // phone app is killed, the phone walks out of range, or its cellular uplink
@@ -2670,9 +2473,6 @@ void ExpEngine::Impl::MainLoop() {
         if (!wd.recv(divert, pkt.data(), kBuf, &len, &addr)) {
             DWORD e = GetLastError();
             stats->recv_err.fetch_add(1);
-            // F05: a dead capture handle used to break out silently while the
-            // UI still said "已连接". Now it is a FAULTED engine state, the
-            // UI is told explicitly, and every waiting worker is released.
             if (running.load()) {
                 running.store(false);
                 SetFault(L"WinDivert capture stopped (err=" +
@@ -2688,8 +2488,7 @@ void ExpEngine::Impl::MainLoop() {
         // here with the same address lets it continue up the stack; the
         // !impostor filter branch above normally prevents this entirely.
         if (addr.Impostor) {
-            stats->inject_attempt.fetch_add(1);
-            UINT sent = 0;
+                    UINT sent = 0;
             BOOL ok = wd.send(divert, pkt.data(), len, &sent, &addr);
             if (ok && sent == len) stats->inject_ok.fetch_add(1);
             else stats->inject_fail.fetch_add(1);
@@ -2707,7 +2506,6 @@ void ExpEngine::Impl::MainLoop() {
         wd.parse(pkt.data(), len, &iph, &ip6, &proto, nullptr, nullptr,
                  &tcph, &udph, &data, &dlen, &next, &nlen);
         if (!iph) {
-            // beta0.1.3: IPv6 can NO LONGER be passed through. beta0.1.2's
             // filter was "ip", so EVERY IPv6 packet bypassed the engine and
             // went out natively — that is the egress-IP flap. The phone's
             // SOCKS5 only speaks ATYP=IPv4, so keep LAN-scope IPv6 and drop
@@ -2734,12 +2532,10 @@ void ExpEngine::Impl::MainLoop() {
         uint16_t dport = tcph ? tcph->DstPort : (udph ? udph->DstPort : 0);
         if (udph) stats->udp_capture.fetch_add(1);
 
-        // ---- beta0.4.9: per-process routing (relay_mode) ----
         // DNS is handled by its own branch below and MUST stay on the A route
         // (SOCKS5 TCP DNS) regardless of process — the phone is a proxy, not a
         // resolver, so native-route DNS would fail. Never B-route UDP:53.
         //
-        // DEFAULT (mode 0 / A++): this whole block is skipped; EVERY process
         // — LOL client, browser, ACE/Guard/Vanguard — falls through to the
         // WinDivert local-reflection -> phone SOCKS5 route below. Equal
         // treatment is the point: no process gets a distinguishable path,
@@ -2776,7 +2572,6 @@ void ExpEngine::Impl::MainLoop() {
         }
 
         // ---- DNS (UDP:53) BEFORE the underlay exclusion ----
-        // beta0.1.8 (report §06): this branch used to sit AFTER the
         // "phone endpoint bypass" test, so a query addressed to the phone's
         // own DHCP-offered resolver (192.168.49.1:53) was classified as
         // underlay traffic and released verbatim — it never reached the DNS
@@ -2791,56 +2586,60 @@ void ExpEngine::Impl::MainLoop() {
             // must never be referenced after MainLoop moves on
             std::vector<uint8_t> q(static_cast<const uint8_t*>(data),
                                    static_cast<const uint8_t*>(data) + dlen);
-            // beta0.4.1: the app-level DNS path must suppress AAAA just like
             // the (now default-disabled) loopback proxy did. Without this,
             // browsers get real AAAA answers for IPv6 we then block, causing
             // Happy-Eyeballs stalls. Answer NOERROR/0 locally, no phone hop.
             if (g_aaaa_suppress.load() &&
                 IsAaaaOnlyQuery(q.data(), q.size())) {
                 std::vector<uint8_t> r = MakeEmptyDnsReply(q.data(), q.size());
-                if (!r.empty()) {
-                    // Build the reply datagram sourced from the queried server.
-                    size_t psz = sizeof(WINDIVERT_IPHDR) +
-                                 sizeof(WINDIVERT_UDPHDR) + r.size();
-                    std::vector<uint8_t> rp(psz, 0);
-                    auto* riph = reinterpret_cast<WINDIVERT_IPHDR*>(rp.data());
-                    auto* rudp = reinterpret_cast<WINDIVERT_UDPHDR*>(
-                        rp.data() + sizeof(WINDIVERT_IPHDR));
-                    riph->Version = 4;
-                    riph->HdrLength = sizeof(WINDIVERT_IPHDR) / 4;
-                    riph->Length = htons(static_cast<uint16_t>(psz));
-                    riph->TTL = 64;
-                    riph->Protocol = IPPROTO_UDP;
-                    riph->SrcAddr = dst_ip;          // queried resolver
-                    riph->DstAddr = iph->SrcAddr;    // app
-                    rudp->SrcPort = dport;
-                    rudp->DstPort = sport;
-                    rudp->Length = htons(static_cast<uint16_t>(
-                        sizeof(WINDIVERT_UDPHDR) + r.size()));
-                    std::memcpy(rp.data() + sizeof(WINDIVERT_IPHDR) +
-                                    sizeof(WINDIVERT_UDPHDR), r.data(), r.size());
-                    WINDIVERT_ADDRESS raddr{};
-                    raddr.Outbound = FALSE;
-                    raddr.Loopback = FALSE;
-                    raddr.Network.IfIdx = addr.Network.IfIdx;
-                    raddr.Network.SubIfIdx = addr.Network.SubIfIdx;
-                    wd.checksums(rp.data(), (UINT)psz, &raddr, 0);
-                    WdInject(divert, wd, rp.data(), (UINT)psz, &raddr,
-                             L"AAAA suppress", 0, stats, log);
+                if (!r.empty() &&
+                    InjectUdpReply(divert, wd, dst_ip, dport, iph->SrcAddr,
+                                   sport, r.data(), r.size(),
+                                   addr.Network.IfIdx, addr.Network.SubIfIdx,
+                                   stats, log, L"AAAA suppress")) {
                     stats->dns_ok.fetch_add(1);
                     continue;
                 }
             }
-            // §5.1: if the app's resolver is the phone itself (Wi-Fi Direct
-            // DHCP hands out 192.168.49.1), the phone would have to CONNECT
             // to its own :53 and never answers. Send the query to a public
             // resolver instead, but keep the original address as the reply
-            // source so the app's socket still matches.
             uint32_t up = PickDnsUpstream(dst_ip, phone_net);
             if (up != dst_ip && !dns_remap_logged.exchange(true)) {
                 WarnLog(log, L"[exp] DNS upstream redirect: " + IpW(dst_ip) +
                     L":53 is phone/private, using " + IpW(up) + L":53 (reply still sourced from " +
                     IpW(dst_ip) + L" as source)");
+            }
+            // Fast path: a fresh cache hit is answered right here in the
+            // capture thread — no worker thread, no phone round trip.
+            {
+                std::vector<uint8_t> creply;
+                if (DnsCacheLookup(&g_app_dns_cache, q, &creply, up) &&
+                    !creply.empty()) {
+                    if (InjectUdpReply(divert, wd, dst_ip, dport, iph->SrcAddr,
+                                       sport, creply.data(), creply.size(),
+                                       addr.Network.IfIdx, addr.Network.SubIfIdx,
+                                       stats, log, L"DNS reply")) {
+                        stats->dns_cache_hit.fetch_add(1);
+                        stats->dns_ok.fetch_add(1);
+                    } else {
+                        stats->dns_fail.fetch_add(1);
+                    }
+                    continue;
+                }
+            }
+            // Bounded admission: the slot is taken BEFORE the worker exists
+            // and released on the worker's single exit path. At the cap the
+            // phone link is saturated — answer SERVFAIL (explainable) instead
+            // of queueing unboundedly; the app's resolver retries on its own.
+            if (!relay::TryAcquireBudget(dns_budget, relay::kDnsWorkerCap)) {
+                std::vector<uint8_t> r = MakeDnsErrorResponse(q.data(), q.size(), 2);
+                if (!r.empty())
+                    InjectUdpReply(divert, wd, dst_ip, dport, iph->SrcAddr,
+                                   sport, r.data(), r.size(),
+                                   addr.Network.IfIdx, addr.Network.SubIfIdx,
+                                   stats, log, L"DNS servfail");
+                stats->dns_admit_reject.fetch_add(1);
+                continue;
             }
             std::atomic<int>* db = &dns_budget;
             auto st = stats;
@@ -2849,33 +2648,13 @@ void ExpEngine::Impl::MainLoop() {
             uint16_t pp = cfg.phone_port;
             ExpAuth au = auth;
             std::thread(DnsWorker, divert, wd, ph, pp, au, st, logfn,
-                        q, up, dst_ip, dport, iph->SrcAddr,
+                        std::move(q), up, dst_ip, dport, iph->SrcAddr,
                         sport, addr.Network.IfIdx, addr.Network.SubIfIdx, db)
                 .detach();
             continue;  // captured packet consumed; reply is synthesized
         }
 
-        // ---- ProxyBridge is_proxy_server_endpoint / is_proxy_udp_endpoint
-        // (Windows/src/ProxyBridge.c:89-125). The relay's OWN upstream
-        // sockets draw local ports from the same ephemeral pool as the apps;
-        // if one of their packets re-enters the redirector, the relay proxies
-        // itself and "proxied apps then hang while the log still looks
-        // normal".
-        //
-        // beta0.1.8 (report §05): the previous condition ALSO matched on the
-        // PORT alone:
-        //     dst_ip == phone_net || SrcAddr == phone_net ||
-        //     dport == phone_port || sport == phone_port
-        // so ANY public connection that happened to use port 8080 (the
-        // phone's default SOCKS5 port) was reinjected verbatim and went out
-        // through Windows' own route — an UNPROXIED egress, i.e. exactly the
-        // "public IP flapping" symptom. The field log shows
-        // "代理端点放行 9" for that path.
-        //
         // The underlay exclusion must therefore be an ENDPOINT match:
-        // the phone IP AND the phone port together (TCP), or the actual
-        // ASSOCIATE relay endpoint (UDP). Public traffic on :8080 now goes
-        // through the normal transparent path.
         bool socks_ctrl = (dst_ip == phone_net && tcph &&
                            ntohs(dport) == cfg.phone_port);
         bool socks_ctrl_rev = (iph->SrcAddr == phone_net && tcph &&
@@ -2917,16 +2696,8 @@ void ExpEngine::Impl::MainLoop() {
                 std::lock_guard<std::mutex> lk(nat_mtx);
                 auto it = nat.find(key);
                 if (it == nat.end()) {
-                    // beta0.2.3: DROP, never inject. This packet is
-                    // addressed to the REAL server ({orig_ip, orig_port})
-                    // and used to be injected UNMODIFIED outbound whenever
-                    // its mapping was already gone — leaking a direct,
-                    // unproxied connection out of the WLAN interface and
-                    // provoking a server RST back into the relay socket
-                    // (field log: err=10053 writes, 阻断 counter growth).
-                    // Fail-closed is always safe: TCP retransmits recover,
-                    // and with the ExpireLoop fix above a live session can
-                    // no longer lose its mapping in the first place.
+                    // Fail-closed: a reflected packet whose mapping is gone
+                    // must never be reinjected unproxied. TCP retransmits recover.
                     uint64_t n = stats->nat_orphan_drop.fetch_add(1) + 1;
                     if (n <= 3)
                         WarnLog(log, L"[exp] orphan reflected packet dropped (mapping gone)" +
@@ -2977,7 +2748,6 @@ void ExpEngine::Impl::MainLoop() {
                 auto it = nat.find(key);
                 bool syn_retransmit = false;
                 if (syn && it != nat.end()) {
-                    // beta0.1.8 (report §07): the previous code erased the
                     // mapping on EVERY fresh SYN. A TCP SYN RETRANSMIT also
                     // satisfies "syn && !ack", so a retransmission could
                     // replace the flow_id and the mapping generation while
@@ -3047,8 +2817,6 @@ void ExpEngine::Impl::MainLoop() {
             }
             if (!have && !syn) {
                 // An already-established flow whose SYN we never saw CANNOT
-                // be taken over mid-stream (architecture doc §4). Passing it
-                // through would send it out unproxied — the egress-IP flap.
                 stats->blocked.fetch_add(1);
                 continue;
             }
@@ -3092,13 +2860,7 @@ void ExpEngine::Impl::MainLoop() {
 
         if (udph && data && dlen > 0) {
             stats->udp_proxy.fetch_add(1);  // handed to UDP ASSOCIATE
-            // Plan §4.5: UDP:443 is NOT unconditionally dropped any more.
-            // Browser QUIC and game traffic both use it; a silent global drop
-            // hid game failures behind a "browser just falls back to TCP"
-            // assumption. It is now offered to UDP ASSOCIATE like any other
-            // datagram. If the phone cannot relay it, the existing
             // fail-closed path drops it — visibly, via udp_assoc_fail /
-            // udp_drop, instead of by an invisible special case.
             if (IsQuicPort(ntohs(dport))) {
                 uint64_t n = stats->udp443_seen.fetch_add(1) + 1;
                 if (n == 1)
@@ -3121,11 +2883,10 @@ void ExpEngine::Impl::MainLoop() {
                 std::lock_guard<std::mutex> lk(udp_mtx);
                 auto it = udp.find(key);
                 if (it == udp.end()) {
-                    // F01: create the session in INITIALIZING and hand the
-                    // handshake to a worker. The capture loop NEVER blocks on
-                    // the phone here — beta0.1.3 called ExpSocks5UdpAssociate
-                    // inline and stalled every TCP SYN / DNS / UDP flow for
-                    // as long as the phone took (3–5s under load).
+                    // Create the session in INITIALIZING and hand the
+                    // handshake to a worker — the capture loop NEVER blocks
+                    // on the phone (an inline ASSOCIATE stalled every TCP
+                    // SYN / DNS / UDP flow for as long as the phone took).
                     auto ns = std::make_shared<UdpSession>();
                     ns->app_ip = iph->SrcAddr;
                     ns->app_port = sport;
@@ -3133,11 +2894,9 @@ void ExpEngine::Impl::MainLoop() {
                     ns->sub_if_idx = addr.Network.SubIfIdx;
                     ns->last = std::chrono::steady_clock::now();
                     ns->state.store(kUdpInit);
-                    ns->pending.push_back(UdpPending{
-                        dst_ip, dport,
-                        std::vector<uint8_t>(
-                            static_cast<const uint8_t*>(data),
-                            static_cast<const uint8_t*>(data) + dlen)});
+                    TryQueueUdpLocked(ns, dst_ip, dport,
+                                      static_cast<const uint8_t*>(data), dlen,
+                                      stats);
                     udp[key] = ns;
                     sess = ns;
                     spawn = true;
@@ -3148,8 +2907,6 @@ void ExpEngine::Impl::MainLoop() {
                     if (st == kUdpReady) {
                         send_now = true;
                     } else if (st == kUdpFailed) {
-                        // beta0.1.8: retry_at is an atomic millisecond tick
-                        // (no data race with the associate worker).
                         int64_t now_ms =
                             std::chrono::duration_cast<std::chrono::milliseconds>(
                                 std::chrono::steady_clock::now().time_since_epoch())
@@ -3157,43 +2914,27 @@ void ExpEngine::Impl::MainLoop() {
                         if (now_ms >= sess->retry_at_ms.load()) {
                             // backoff expired: retry the handshake once more
                             sess->state.store(kUdpInit);
-                            std::lock_guard<std::mutex> plk(sess->q_mtx);
-                            if (sess->pending.size() < kUdpPendingMax)
-                                sess->pending.push_back(UdpPending{
-                                    dst_ip, dport,
-                                    std::vector<uint8_t>(
-                                        static_cast<const uint8_t*>(data),
-                                        static_cast<const uint8_t*>(data) + dlen)});
-                            else
-                                stats->udp_drop.fetch_add(1);
                             spawn = true;
-                        } else {
-                            // still backing off: bounded queue
-                            std::lock_guard<std::mutex> plk(sess->q_mtx);
-                            if (sess->pending.size() < kUdpPendingMax)
-                                sess->pending.push_back(UdpPending{
-                                    dst_ip, dport,
-                                    std::vector<uint8_t>(
-                                        static_cast<const uint8_t*>(data),
-                                        static_cast<const uint8_t*>(data) + dlen)});
-                            else
-                                stats->udp_drop.fetch_add(1);
                         }
+                        // queued either way: packets captured during the
+                        // backoff window must not be dropped silently
+                        TryQueueUdpLocked(sess, dst_ip, dport,
+                                          static_cast<const uint8_t*>(data),
+                                          dlen, stats);
                     } else {
-                        // still handshaking (or backing off): bounded queue
-                        std::lock_guard<std::mutex> plk(sess->q_mtx);
-                        if (sess->pending.size() < kUdpPendingMax)
-                            sess->pending.push_back(UdpPending{
-                                dst_ip, dport,
-                                std::vector<uint8_t>(
-                                    static_cast<const uint8_t*>(data),
-                                    static_cast<const uint8_t*>(data) + dlen)});
-                        else
-                            stats->udp_drop.fetch_add(1);
+                        // still handshaking: bounded queue
+                        TryQueueUdpLocked(sess, dst_ip, dport,
+                                          static_cast<const uint8_t*>(data),
+                                          dlen, stats);
                     }
                 }
             }
             if (spawn) {
+                // Unified admission: the slot is held from BEFORE the
+                // handshake thread exists until the recv thread's single
+                // fetch_sub on exit — no budget blind zone during handshake.
+                relay::TryAcquireBudget(udp_budget,
+                                        relay::kRelayBudgetUnbounded);
                 std::thread(UdpAssociateWorker, sess, phone8, cfg.phone_port,
                             auth, log, stats, &udp_budget, divert, wd, &running)
                     .detach();
@@ -3202,7 +2943,7 @@ void ExpEngine::Impl::MainLoop() {
                                      static_cast<const uint8_t*>(data),
                                      static_cast<int>(dlen))) {
                     sess->last_dst_ip.store(dst_ip);
-                    sess->last_dst_port.store(ntohs(dport));
+                    sess->last_dst_port_net.store(dport);
                     stats->udp_sent.fetch_add(1);
                 } else {
                     stats->udp_drop.fetch_add(1);
@@ -3214,7 +2955,6 @@ void ExpEngine::Impl::MainLoop() {
             continue;
         }
 
-        // beta0.1.3: NOTHING that reaches here may leave unproxied. Every
         // public-destination packet must have been consumed by one of the
         // branches above (TCP reflection / DNS relay / UDP relay). Passing
         // it through would be an unproxied egress — the IP flap. Count it as
@@ -3249,7 +2989,6 @@ bool ExpEngine::Start(const ExpConfig& cfg, std::wstring* error) {
     g_stats_interval_s.store(I->policy.stats_interval_s);
     g_fast_handshake.store(I->policy.fast_handshake);
     g_aaaa_suppress.store(I->policy.aaaa_suppress);
-    I->dnsproxy.aaaa_suppress.store(I->policy.aaaa_suppress);
     anticheat::InitNames();   // beta0.4.1: built-in + file-based direct list
     I->log(L"[exp] policy: UDP443=" +
            std::wstring(I->policy.udp443_drop ? L"drop" : L"proxy") +
@@ -3259,9 +2998,7 @@ bool ExpEngine::Start(const ExpConfig& cfg, std::wstring* error) {
            (I->policy.aaaa_suppress ? L"suppress" : L"allow (test)") +
            L" firewall inbound=" +
            (I->policy.firewall_allow ? L"allow add" : L"detect only") +
-           L" DNS=" + (I->policy.system_dns_proxy
-                          ? L"legacy(loopback+netsh)"
-                          : L"app-level(WinDivert UDP:53, system DNS untouched)") +
+           L" DNS=app-level (WinDivert UDP:53, system DNS untouched)" +
            L" relay-mode=" + std::to_wstring(I->policy.relay_mode) +
            L" (" + (I->policy.relay_mode == 1
                        ? L"OPT-IN: ACE/Guard->SOCKS5, others->native(no net here)"
@@ -3298,15 +3035,12 @@ bool ExpEngine::Start(const ExpConfig& cfg, std::wstring* error) {
     I->log(L"[exp] SOCKS5 auth ok " + cfg.phone_ip + L":" +
            std::to_wstring(cfg.phone_port));
 
-    // --- G0 gate (plan §11): verify the phone can actually REACH the
-    // Internet — a full SOCKS5 CONNECT through the phone to a public DNS
-    // endpoint. Auth alone proves nothing about egress. If this fails,
     // WinDivert capture would only create a soft black hole.
     I->status(L"Verifying phone egress (G0)...");
     {
         auto t0 = std::chrono::steady_clock::now();
         std::string gerr;
-        uint32_t dns_ip = IpToNet("223.5.5.5");
+        uint32_t dns_ip = IpToNet(dns::kDefaultResolver);
         SOCKET g = ExpSocks5TcpConnect(
             I->phone8, static_cast<uint16_t>(cfg.phone_port), I->auth,
             dns_ip, htons(53), &gerr);
@@ -3321,18 +3055,14 @@ bool ExpEngine::Start(const ExpConfig& cfg, std::wstring* error) {
         int ms = static_cast<int>(std::chrono::duration_cast<
             std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
             .count());
-        I->log(L"[exp] G0 egress check passed (CONNECT 223.5.5.5:53, " +
-               std::to_wstring(ms) + L"ms) - phone can reach public net");
+        I->log(L"[exp] G0 egress check passed (CONNECT " +
+               std::wstring(dns::kDefaultResolver, dns::kDefaultResolver + 9) +
+               L":53, " + std::to_wstring(ms) +
+               L"ms) - phone can reach public net");
     }
 
     // --- Route DIAGNOSTICS ONLY — the route table is NEVER mutated. ---
-    // beta0.1.2 installed 0.0.0.0/1 + 128.0.0.0/1 via the phone. On the
-    // test machine those calls failed ("半默认路由添加失败 err 0") while
-    // WinDivert still captured 30+ TCP flows: Windows already had two
-    // default routes, so the half-routes were unnecessary AND polluted the
-    // table. WinDivert NETWORK layer observes every packet Windows routes;
     // we only need to REPORT the uplink, never seize it. This also removes
-    // the "路由黑洞" class of failure the architecture doc warns about.
     {
         MIB_IPFORWARDROW phone_row{};
         uint32_t phone_net = IpToNet(I->phone8);
@@ -3346,16 +3076,18 @@ bool ExpEngine::Start(const ExpConfig& cfg, std::wstring* error) {
         MIB_IPFORWARDROW inet_row{};
         uint32_t probe = htonl(0x01010101);  // 1.1.1.1
         DWORD e = GetBestRoute(probe, 0, &inet_row);
-        I->phone_only_uplink =
+        // Diagnostic-only snapshot state: one read per Start, never consumed
+        // elsewhere, so plain locals instead of Impl storage.
+        const bool phone_only_uplink =
             (e != NO_ERROR) ||
             (inet_row.dwForwardIfIndex == phone_row.dwForwardIfIndex);
-        I->uplink_if = (e == NO_ERROR) ? inet_row.dwForwardIfIndex : 0;
+        const DWORD uplink_if = (e == NO_ERROR) ? inet_row.dwForwardIfIndex : 0;
         std::wstring legacy = FindLegacyTunAdapter();
         I->log(L"[exp] ENGINE_ROUTE_SNAPSHOT internet egress ifIndex=" +
-               std::to_wstring(I->uplink_if) +
+               std::to_wstring(uplink_if) +
                L" / phone link ifIndex=" +
                std::to_wstring(phone_row.dwForwardIfIndex) +
-               (I->phone_only_uplink
+               (phone_only_uplink
                     ? L" - same interface"
                     : L" - another default uplink exists") +
                L" / legacy virtual adapter=" +
@@ -3367,93 +3099,12 @@ bool ExpEngine::Start(const ExpConfig& cfg, std::wstring* error) {
                    L"verify its default route manually before acceptance");
     }
 
-    // --- Local DNS proxy + point the phone adapter at 127.0.0.1.
-    // The phone's Wi-Fi Direct DHCP offers its own address as the DNS
-    // server, but the phone is a SOCKS5 proxy, not a resolver. We run a
-    // loopback DNS server and repoint the adapter there; every query is
-    // relayed over SOCKS5 (TCP DNS) to a public resolver. (See DnsProxy.)
-    //
-    // beta0.1.8 (report §06): the previous code said "keep the original DNS
-    // and rely on the WinDivert interception" whenever the proxy could not
-    // be set up — but the capture filter EXCLUDES every packet addressed to
-    // the phone IP, so a query to the phone's own DHCP-offered resolver
-    // (192.168.49.1:53) could never reach the DNS branch. The "fallback"
-    // was unreachable by construction, which is why NCSI (and therefore the
-    // Wi-Fi "Internet" icon) flickered. Two changes:
-    //   1. the filter now lets UDP/53 to the phone through, so the
-    //      interception fallback is genuinely reachable, and
-    //   2. a failed setup is reported as an explicit DEGRADED state instead
-    //      of being silently treated as "will work anyway".
-    bool dns_ready = false;
-    if (!I->policy.system_dns_proxy) {
-        // beta0.4.1 DEFAULT: the system DNS configuration is NEVER touched.
-        // All name resolution is served by the application-layer path below:
-        // WinDivert captures UDP:53 queries (filter clause at BuildCaptureFilter)
-        // and DnsWorker relays them over SOCKS5 TCP DNS to a public resolver,
-        // synthesising a reply that looks like it came from the queried server.
-        // This avoids netsh/loopback system pollution, needs no DNS restore on
-        // Stop, and leaves NCSI / other apps' resolver settings untouched.
-        dns_ready = true;   // DNS is handled — just not by a system override
-        I->log(L"[exp] DNS app-level ACTIVE: system DNS UNTOUCHED (no netsh, no "
-               L"127.0.0.1 override); UDP:53 intercepted by WinDivert and relayed "
-               L"over SOCKS5 TCP DNS to public resolver");
-    } else if (BackupAdapterDns(I->phone8, &I->dns_backup)) {
-        I->dnsproxy.sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-        if (I->dnsproxy.sock != INVALID_SOCKET) {
-            // beta0.2.3 root fix: Windows UDP sockets report the ICMP
-            // port-unreachable of an EARLIER sendto (client port closed) as
-            // WSAECONNRESET on the NEXT recvfrom — that used to kill the
-            // receive loop while port 53 stayed bound. Disable the
-            // behaviour entirely; the loop's tolerant branch below is the
-            // second line of defence.
-            BOOL dis_connreset = FALSE;
-            if (WSAIoctl(I->dnsproxy.sock, SIO_UDP_CONNRESET,
-                         &dis_connreset, sizeof(dis_connreset), nullptr, 0,
-                         nullptr, nullptr, nullptr) == SOCKET_ERROR) {
-                I->log(L"[exp] DNS: failed to disable SIO_UDP_CONNRESET err=" +
-                       std::to_wstring(WSAGetLastError()) +
-                       L"(receive loop relies on tolerant branch)");
-            }
-            sockaddr_in la{};
-            la.sin_family = AF_INET;
-            la.sin_addr.s_addr = inet_addr("127.0.0.1");
-            la.sin_port = htons(53);
-            if (bind(I->dnsproxy.sock, reinterpret_cast<sockaddr*>(&la),
-                     sizeof(la)) == SOCKET_ERROR) {
-                closesocket(I->dnsproxy.sock);
-                I->dnsproxy.sock = INVALID_SOCKET;
-                I->log(L"[exp] DNS_DEGRADED: cannot bind local DNS proxy 127.0.0.1:53"
-                       L"(port in use?) - system lookups fall back to WinDivert interception");
-            } else {
-                I->dnsproxy.running.store(true);
-                I->dnsproxy_thr = std::thread(
-                    DnsProxyLoop, &I->dnsproxy, I->phone8,
-                    static_cast<uint16_t>(I->cfg.phone_port), I->auth,
-                    I->stats, I->log);
-                std::wstring name = L"\"" + I->dns_backup.ifname + L"\"";
-                bool ok = RunNetsh(L"interface ip set dns name=" + name +
-                                   L" static 127.0.0.1 primary");
-                I->dns_backup.changed = ok;
-                if (ok) {
-                    dns_ready = true;
-                    I->log(L"[exp] local DNS proxy up (127.0.0.1:53), adapter '" +
-                           I->dns_backup.ifname +
-                           L"' DNS set to 127.0.0.1 (restored on stop)");
-                } else {
-                    I->log(L"[exp] DNS_DEGRADED: 127.0.0.1:53 bound but adapter '" +
-                           I->dns_backup.ifname + L"' DNS config failed - "
-                           L"system lookups fall back to WinDivert interception");
-                }
-            }
-        } else {
-            I->log(L"[exp] DNS_DEGRADED: local DNS socket creation failed - "
-                   L"system lookups fall back to WinDivert interception");
-        }
-    } else {
-        I->log(L"[exp] DNS_DEGRADED: phone adapter not found (gateway match failed) - "
-               L"system lookups fall back to WinDivert interception");
-    }
-    I->dns_ready = dns_ready;
+    // DNS is fully application-level: WinDivert intercepts UDP:53 and
+    // DnsWorker relays it over SOCKS5 TCP DNS. No loopback listener, no
+    // netsh change, no restore needed on Stop.
+    I->log(L"[exp] DNS app-level ACTIVE: system DNS UNTOUCHED (no netsh, no "
+           L"127.0.0.1 override); UDP:53 intercepted by WinDivert and relayed "
+           L"over SOCKS5 TCP DNS to public resolver");
     {
         std::lock_guard<std::mutex> lk(g_app_dns_cache.mtx);
         g_app_dns_cache.map.clear();   // never serve stale answers across reconnects
@@ -3483,26 +3134,7 @@ bool ExpEngine::Start(const ExpConfig& cfg, std::wstring* error) {
     I->local_port = ntohs(la.sin_port);
 
     // --- capture filter: outbound public traffic + the listener's own
-    // packets (loopback return path). The phone IP is excluded at the
     // driver level so the underlay never loops back into the engine.
-    // beta0.1.3: capture ALL outbound IPv4 AND IPv6 egress, exempting only
-    // loopback and the phone's SOCKS5 endpoint (loop avoidance). beta0.1.2
-    // used `ip` only, so every IPv6 packet bypassed the engine and went out
-    // natively — with two default routes on this machine that is exactly
-    // the unproxied egress that made the public IP flap.
-    // beta0.1.5 — three concrete gaps in 0.1.4's filter:
-    //  * no `!impostor`: every packet we reinject UNCHANGED (LAN bypass,
-    //    local IPv6, stray loopback) is outbound, so it matched the filter
-    //    again and could be captured/reinjected indefinitely. The field log
-    //    shows recv_ok climbing 698 -> 870 -> 960 over 20s while every
-    //    business counter (TCP sessions, bytes, DNS, UDP) stayed frozen —
-    //    exactly that idle churn eating the capture queue.
-    //  * listener replies were restricted to `outbound`; a reply that the
-    //    stack classifies otherwise was never rewritten, so the app got a
-    //    packet addressed to 127.0.0.1/local_port and reset the flow.
-    //  * `outbound` on the IPv6 branch missed any inbound-classified egress.
-    // Verified with WinDivertHelperCompileFilter: `impostor` is a legal
-    // filter token on this WinDivert build.
     std::string filter = BuildCaptureFilter(I->phone8, I->local_port);
 
     I->status(L"Opening WinDivert capture...");
@@ -3534,7 +3166,6 @@ bool ExpEngine::Start(const ExpConfig& cfg, std::wstring* error) {
     I->accept_thr = std::thread([I] { I->AcceptLoop(); });
     I->main_thr = std::thread([I] { I->MainLoop(); });
     I->expire_thr = std::thread([I] { I->ExpireLoop(); });
-    // beta0.5.0: reset one-shot watchdog state for this session and start
     // the phone-liveness thread (no-op if disabled in exp_policy.ini).
     I->liveness_strikes.store(0);
     I->phone_lost_reported.store(false);
@@ -3555,12 +3186,8 @@ bool ExpEngine::Start(const ExpConfig& cfg, std::wstring* error) {
 void ExpEngine::Stop() {
     Impl* I = impl_.get();
     if (!I) return;
-    // beta0.1.3: NO early return. The DNS override and loopback proxy are
-    // installed BEFORE running becomes true. If Start failed midway (e.g.
-    // WinDivertOpen denied for lack of admin rights), beta0.1.2's early
-    // return left the adapter pointing at a now-dead 127.0.0.1:53 — name
-    // resolution stayed broken even after "disconnect". Every cleanup step
-    // below is idempotent, so always run it.
+    // Every cleanup step below is idempotent, so always run it (a Start
+    // failure must never leave half-cleaned state).
     I->running.exchange(false);
     I->state.store(Impl::kStopped);
     I->status(L"disconnecting...");
@@ -3572,9 +3199,9 @@ void ExpEngine::Stop() {
         closesocket(I->listener);
         I->listener = INVALID_SOCKET;
     }
-    // close all READY UDP associations -> recv threads exit on socket error.
-    // An INITIALIZING one is still owned by its handshake worker, which
-    // checks the stop flag and closes the association itself.
+    // Close READY UDP associations (recv threads exit on socket error); an
+    // INITIALIZING one belongs to its handshake worker, which honours the
+    // stop flag itself.
     {
         std::lock_guard<std::mutex> lk(I->udp_mtx);
         for (auto& kv : I->udp)
@@ -3587,77 +3214,55 @@ void ExpEngine::Stop() {
     if (I->accept_thr.joinable()) I->accept_thr.join();
     if (I->expire_thr.joinable()) I->expire_thr.join();
     if (I->liveness_thr.joinable()) I->liveness_thr.join();
-    // detached TCP pumps exit once both of their sockets are closed — close
-    // every live session here, then wait for the workers to deregister.
-    // CloseOnce is the single owner of the handle: if the worker already
-    // closed (or is closing) the same socket, this is a no-op instead of a
-    // second closesocket on a possibly recycled number.
+    // Close every live TCP session so detached pumps exit; CloseOnce is the
+    // single handle owner (no second closesocket on a recycled number).
     {
         std::lock_guard<std::mutex> lk(I->tcp_reg.mtx);
         for (auto& ts : I->tcp_reg.live) ts->CloseOnce();
     }
-    for (int i = 0; i < 50 && I->tcp_budget.load() > 0; ++i) Sleep(100);
+    // A bounded wait is not proof (P0): verify each budget reached zero.
+    // Residue keeps the WinDivert DLL loaded — never call into a freed DLL.
+    auto drain_budget = [&](const wchar_t* name, std::atomic<int>& b) {
+        for (int i = 0; i < 50 && b.load() > 0; ++i) Sleep(100);
+        int left = b.load();
+        if (left > 0)
+            I->log(L"[exp] STOP: " + std::wstring(name) +
+                   L" budget NOT drained: " + std::to_wstring(left) +
+                   L" task(s) still live after the 5s wait");
+        return left == 0;
+    };
+    bool tcp_drained = drain_budget(L"TCP", I->tcp_budget);
     {
         std::lock_guard<std::mutex> lk(I->tcp_reg.mtx);
         I->tcp_reg.live.clear();
     }
-    // detached DNS workers and UDP recv threads hold only copied state +
-    // shared_ptr stats; wait for them to drain before FreeLibrary
-    for (int i = 0; i < 50 && I->dns_budget.load() > 0; ++i) Sleep(100);
-    for (int i = 0; i < 50 && I->udp_budget.load() > 0; ++i) Sleep(100);
-    // stop the loopback DNS proxy (closing its socket makes the loop exit),
-    // then drain the in-flight query workers and close the pooled links.
-    if (I->dnsproxy.sock != INVALID_SOCKET) {
-        I->dnsproxy.running.store(false);
-        closesocket(I->dnsproxy.sock);
-        I->dnsproxy.sock = INVALID_SOCKET;
+    // DNS/UDP detached threads hold only copied state + stats shared_ptr.
+    bool dns_drained = drain_budget(L"DNS", I->dns_budget);
+    bool udp_drained = drain_budget(L"UDP", I->udp_budget);
+    AppDnsPoolDrain();   // close app-level DNS pooled links on stop
+    if (tcp_drained && dns_drained && udp_drained) {
+        if (I->wd.dll) { FreeLibrary(I->wd.dll); I->wd = WD{}; }
+    } else {
+        I->log(L"[exp] STOP: residual tasks detected -> WinDivert DLL kept "
+               L"loaded (safe shutdown, no freed-DLL calls)");
     }
-    if (I->dnsproxy_thr.joinable()) I->dnsproxy_thr.join();
-    for (int i = 0; i < 50 && I->dnsproxy.budget.load() > 0; ++i) Sleep(100);
-    {
-        std::lock_guard<std::mutex> lk(I->dnsproxy.pool_mtx);
-        for (SOCKET s : I->dnsproxy.pool) closesocket(s);
-        I->dnsproxy.pool.clear();
-    }
-    AppDnsPoolDrain();   // beta0.4.3: close app-level DNS pooled links on stop
-    // restore the adapter DNS configuration we overrode on Start
-    if (I->dns_backup.changed) {
-        std::wstring name = L"\"" + I->dns_backup.ifname + L"\"";
-        if (I->dns_backup.servers.empty() || I->dns_backup.dhcp) {
-            // DHCP-advertised DNS returns by itself; forcing "static" here
-            // would permanently change a setting the user never touched.
-            RunNetsh(L"interface ip set dns name=" + name + L" source=dhcp");
-        } else {
-            RunNetsh(L"interface ip set dns name=" + name + L" static " +
-                     I->dns_backup.servers[0] + L" primary");
-            for (size_t k = 1; k < I->dns_backup.servers.size(); ++k)
-                RunNetsh(L"interface ip add dns name=" + name + L" " +
-                         I->dns_backup.servers[k] + L" index=" +
-                         std::to_wstring(k + 1));
-        }
-        I->dns_backup.changed = false;
-        I->log(L"[exp] adapter DNS restored" +
-               std::wstring(I->dns_backup.dhcp ? L"(DHCP automatic)"
-                                               : L"(original static list)"));
-    }
-    if (I->wd.dll) { FreeLibrary(I->wd.dll); I->wd = WD{}; }
-    I->log(L"[exp] ENGINE_STOP state=STOPPED; capture handle and DNS config cleaned"
-           L"(system routing table untouched)");
+    I->log(L"[exp] ENGINE_STOP state=STOPPED; capture handle cleaned"
+           L"(system DNS and routing table untouched)");
+    static const StatField kFinal[] = {
+        {L"", &EngineStats::recv_ok},
+        {L" / recv-err ", &EngineStats::recv_err},
+        {L" / inject-ok ", &EngineStats::inject_ok},
+        {L" / inject-fail ", &EngineStats::inject_fail},
+        {L" / NAT collision ", &EngineStats::nat_collision},
+        {L" / leak ", &EngineStats::leak},
+        {L" / DNS ok ", &EngineStats::dns_ok},
+        {L" fail ", &EngineStats::dns_fail},
+        {L" / DNS upstream unreachable ", &EngineStats::dns_up_connect_fail},
+        {L" send-fail ", &EngineStats::dns_up_send_fail},
+        {L" recv-fail ", &EngineStats::dns_up_recv_fail},
+    };
     I->log(L"[exp] engine final stats: recv " +
-           std::to_wstring(I->stats->recv_ok.load()) + L" / recv-err " +
-           std::to_wstring(I->stats->recv_err.load()) + L" / inject-ok " +
-           std::to_wstring(I->stats->inject_ok.load()) + L" / inject-fail " +
-           std::to_wstring(I->stats->inject_fail.load()) + L" / NAT collision " +
-           std::to_wstring(I->stats->nat_collision.load()) + L" / leak " +
-           std::to_wstring(I->stats->leak.load()) + L" / DNS ok " +
-           std::to_wstring(I->stats->dns_ok.load()) + L" fail " +
-           std::to_wstring(I->stats->dns_fail.load()) + L" / DNS loopback reset " +
-           std::to_wstring(I->stats->dns_loop_reset.load()) + L" recv-fatal " +
-           std::to_wstring(I->stats->dns_loop_fatal.load()) +
-           L" / DNS upstream unreachable " +
-           std::to_wstring(I->stats->dns_up_connect_fail.load()) +
-           L" send-fail " + std::to_wstring(I->stats->dns_up_send_fail.load()) +
-           L" recv-fail " + std::to_wstring(I->stats->dns_up_recv_fail.load()));
+           AppendFields(L"", *I->stats, kFinal, std::size(kFinal)));
     I->status(L"not connected");
 }
 

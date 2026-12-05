@@ -22,11 +22,28 @@ import java.net.Socket
  * good probe is enough — we no longer demand that all three chains pass). All
  * TCP/IP work stays native to the engine; this object only orchestrates.
  */
+internal fun readFully(inp: InputStream, buf: ByteArray): Boolean {
+    var r = 0
+    while (r < buf.size) {
+        val n = inp.read(buf, r, buf.size - r)
+        if (n < 0) return false
+        r += n
+    }
+    return true
+}
+
 internal object UpstreamNetworkManager {
 
-    /** Shared with the host auto-probe so both ends use the identical candidate order. */
+    /** The unified diagnostic candidate order (default resolver first), shared
+     *  with the PC diagnostic button so both ends probe in the same order.
+     *  Diagnostics only — never written into forwarding or system DNS config. */
     internal val UDP_SELF_TEST_DNS_POOL =
-        listOf("119.29.29.29", "223.5.5.5", "114.114.114.114")
+        listOf(UdpProbe.DEFAULT_DNS_HOST, "119.29.29.29", "114.114.114.114")
+
+    /** VPN (tun2socks) DNS servers — a different role from the probe pool; the
+     *  running order is preserved, only the definition is unified. */
+    internal val VPN_DNS_SERVERS =
+        listOf("119.29.29.29", UdpProbe.DEFAULT_DNS_HOST)
 
     /**
      * Single handshake. Opens ONE TCP connection, performs the SOCKS5 greeting
@@ -48,24 +65,11 @@ internal object UpstreamNetworkManager {
             Socket().use { s ->
                 s.connect(InetSocketAddress(proxyIp, proxyPort), timeoutMs)
                 s.soTimeout = timeoutMs
-                val out = s.getOutputStream()
-                val inp = s.getInputStream()
-                // Offer no-auth and user/pass; the host picks.
-                out.write(byteArrayOf(0x05, 0x02, 0x00, 0x02))
-                out.flush()
-                val method = ByteArray(2)
-                if (!readFully(inp, method) || method[0] != 0x05.toByte()) return@runCatching false
-                when (method[1].toInt() and 0xFF) {
-                    0x02 -> {
-                        out.write(Socks5Parser.buildUserPassRequest(user, pass))
-                        out.flush()
-                        val auth = ByteArray(2)
-                        if (!readFully(inp, auth) || auth[1] != 0x00.toByte()) return@runCatching false
-                    }
-                    0x00 -> { /* no-auth accepted (legacy host) */ }
-                    else -> return@runCatching false
-                }
-                true
+                // Shared greeting; a legacy host that accepts no-auth is fine here.
+                Socks5Parser.clientGreeting(
+                    s.getInputStream(), s.getOutputStream(), user, pass,
+                    Socks5Parser.AuthPolicy.LEGACY_OK
+                ) == null
             }
         }.getOrDefault(false)
     }
@@ -82,26 +86,19 @@ internal object UpstreamNetworkManager {
         user: String?,
         pass: String?,
         pool: List<String> = UDP_SELF_TEST_DNS_POOL,
-        timeoutMs: Int = 5000
+        timeoutMs: Int = 5000,
+        cancelled: (() -> Boolean)? = null
     ): String? {
-        for (dns in pool) {
-            val err = UdpProbe.socks5UdpDnsProbe(
-                socksHost, socksPort, dnsHost = dns,
-                socksUser = user, socksPass = pass, timeoutMs = timeoutMs
-            )
-            if (err == null) return dns
-            Log.i("UpstreamNet", "deep probe failed via $dns: $err; next candidate")
-        }
-        return null
+        // ONE handshake + UDP ASSOCIATE for the whole pool: the diagnostics
+        // must not compete with the real session's SOCKS5 authentication.
+        val r = UdpProbe.relayProbe(
+            socksHost, socksPort, pool,
+            timeoutMs = timeoutMs, socksUser = user, socksPass = pass,
+            cancelled = cancelled
+        )
+        if (!r.ok && r.reason != "cancelled")
+            Log.i("UpstreamNet", "deep probe failed: ${r.reason}; candidates=${pool.joinToString()}")
+        return r.host
     }
 
-    private fun readFully(inp: InputStream, buf: ByteArray): Boolean {
-        var r = 0
-        while (r < buf.size) {
-            val n = inp.read(buf, r, buf.size - r)
-            if (n < 0) return false
-            r += n
-        }
-        return true
-    }
 }

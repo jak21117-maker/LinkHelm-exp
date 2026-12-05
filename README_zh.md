@@ -1,19 +1,16 @@
 # LinkHelm-exp
 
-**v0.5.0 —— beta0.4.0 基线以来的全部演进：应用级 DNS 栈、对反作弊友好的透明传输、手机存活看门狗**
+**v0.6.0 —— DNS 统一调度、共享执行更高效、连接统计更清晰**
 
-> ### 自 beta0.4.0 以来的更新（汇总）
-> - **DNS 栈，完全在应用内部** —— WinDivert 拦截 UDP:53 并经 SOCKS5 TCP DNS 转发；系统/网卡 DNS 设置全程不改、退出无需还原。在此之上叠加了应用内应答缓存（TTL 限幅 30–300 秒，负面应答不缓存）与最多 8 条健康 SOCKS5 长连接的连接池（含空闲重拨）—— 共同解决了连接洪泛打满手机导致的时快时慢与 DNS/CONNECT 大量超时。
-> - **对反作弊友好的透明传输** —— 受保护/反作弊进程与其它所有程序走完全相同的 relay：无 DLL 注入、无系统代理、无虚拟网卡、无按进程的本地回环监听，流量特征与普通流量无异（同一出口、同一 SOCKS5 封装、无按流标记）。可选的按进程分流经 `RelayMode` 配置（`0`=全 relay 默认，`1`/`2`=分流模式），进程名单可用 `linkhelm_direct_exes.txt` 扩展。
-> - **手机存活看门狗（v0.5.0 新增）** —— PC 端每 10 秒用一次真实 SOCKS5 CONNECT 到公网 DNS 探测手机（`tcp=0` 无活跃流时同样探测）。连续 3 次失败——手机 App 被关闭、走远失去信号或蜂窝断网——即自动断开连接，UI 复位为"未连接"（不自动重连，由你手动恢复）。
-> - **Steam++ / Watt Toolkit 共存** —— Steam++ 的 `127.0.0.1` 回环段永不被捕获，其上游与其它流量一样走同一条透明 relay，系统代理模式与 Hosts 模式下都能与 LinkHelm 并存。
-> - **可选短握手** —— `FastHandshake=1` 可把 SOCKS5 greeting＋认证＋CONNECT 合并为一次发送（对手机端定长字节解析器协议安全）；默认关闭。
-> - **减少日志刷屏** —— 周期统计间隔 30 秒 → 60 秒；逐流失败噪音进一步下降。
-> - **Bugfix** —— 修正开机自启动注册表路径的转义错误。
+> ### 自 v0.5.0 到 v0.6.0 的更新
+> - **DNS 统一调度** —— 两端各由一个共享 DNS 入口完成构包、应答匹配与探测；UI、看门狗与手机端服务直接调用。校验采用无符号事务 ID 与正确 opcode 掩码；一次诊断复用单个 SOCKS5 UDP 关联。
+> - **运行效率** —— 共享子进程执行器（有界排水＋超时）、表驱动统计、UI 控件与字体缓存；手机端拒绝路径不再整表复制 metrics()；每个握手阶段由单一单调截止时间约束。
+> - **统计与日志更清晰** —— 目标侧失败（上游超时/拒绝/不可达）与代理链路异常分开计数；取消的拨号不计入失败；默认日志为简洁的周期汇总，逐流原因保留在详细日志。
+> - **Android** —— versionName v0.6.0，versionCode 91；手机端 SOCKS5 Host 数据面与签名身份与主线应用一致。
 >
 > 详见 [RELEASE_NOTES.md](RELEASE_NOTES.md)。
 
-**基线：beta0.4.0 —— 实验分支：无虚拟网卡的透明代理（WinDivert + SOCKS5），基于 LinkHelm 1.1.3 基线重建**
+**基线：v0.5.0 —— 实验分支：无虚拟网卡的透明代理（WinDivert + SOCKS5），基于 LinkHelm 1.1.3 基线重建**
 
 本仓库是 LinkHelm 的独立实验分支。源码基线为 **v1.1.3**（`backup_v1.1.3/`：界面打磨、重连治理、ICS 共享与文件传输原样保留）；移除 Wintun+lwIP 与商店加速，数据面替换为 WinDivert+SOCKS5（relay 层对齐 ProxyBridge 架构）。
 
@@ -23,7 +20,7 @@
 
 ## 与主线（LinkHelm 1.1.3）的差异
 
-| 项目 | 主线 LinkHelm 1.1.3 | LinkHelm-exp v0.5.0 |
+| 项目 | 主线 LinkHelm 1.1.3 | LinkHelm-exp v0.6.0 |
 |---|---|---|
 | 数据面 | Wintun (TUN) → hev-socks5-tunnel (lwIP) → SOCKS5 | WinDivert 拦截 → 本地 TCP 反射桥 / SOCKS5 UDP ASSOCIATE → SOCKS5 |
 | 虚拟网卡 | LinkHelm-IwIP（lwIP 网卡） | **无** |
@@ -49,7 +46,7 @@ UDP:  应用数据报 → WinDivert 捕获 → 按源端点建立会话
       → WinDivert inbound 回注
 ```
 
-TCP 反射方案受 okatodev/wfp-divert（MIT，源码快照在 `wfp-divert-ref/`）启发，并修复了架构研究时发现的 P0 问题：
+TCP 反射方案受 okatodev/wfp-divert（MIT）启发，并修复了架构研究时发现的 P0 问题：
 
 1. SOCKS5 客户端实现 **0x02 用户名/密码认证**（wfp-divert 只有 0x00）；
 2. UDP ASSOCIATE 握手**不持全局锁**（慢握手不阻塞其它 UDP 流）；
@@ -97,11 +94,12 @@ engine/linkhelm_ics.exe    ICS 共享模块（与主线同源构建）
 ## 目录
 
 ```
-backup_v1.1.3_src/   主线 v1.1.3 C++ 源码完整未改动备份
-src/                 exp 工作源码（裁剪版 app_main + 新增 exp_engine/exp_socks5）
-wfp-divert-ref/      wfp-divert 源码快照（MIT，研究参考）
-windivert/           WinDivert 头文件与运行时文件
-docs/                架构文档（本 README 是 docs/ARCHITECTURE 的摘要）
+src/          PC 端源码（app_main / exp_engine / exp_socks5 / net_control / file_transfer / tray）
+tests/        自测与探针工具
+android/      手机端 SOCKS5 Host（Kotlin）
+windivert/    WinDivert 头文件与运行时文件
+engine/       linkhelm_ics.exe（app_main 启动的 ICS 辅助程序）
+ci/           本地签名用的 debug keystore
 ```
 
 ## 真机诊断：先跑 `socks5_probe.exe`（无需管理员）
@@ -131,55 +129,58 @@ tests\socks5_probe.exe 192.168.49.1 8080 <账号> <密码>
 
 ## Changelog（变更日志）
 
-### v0.5.0 — 自 beta0.4.0 以来的汇总变更
+### v0.6.0 — 自 v0.5.0 以来的变化
 
-**DNS（PC，完全应用内；系统 DNS 不动）**
-- WinDivert 拦截 UDP:53 并经 SOCKS5 TCP DNS 转发；不碰 netsh、不改网卡、无需还原。`SystemDnsProxy=1` 可恢复旧的回环代理+netsh 行为。
-- 应用内 DNS 应答缓存（TTL 限幅 30–300 秒、改写事务 ID、负面应答不缓存、重连清空）。
-- DNS 连接池：最多 8 条健康 SOCKS5 长连接跨查询复用，含空闲失效重拨 —— 消除每查询一连接的洪泛打满手机导致的 DNS/CONNECT 超时。
+**DNS 统一调度（双端）**
+- 两端各由一个共享入口完成 DNS 构包、应答匹配与探测；UI、看门狗与手机端服务
+  直接调用，不再各自维护一套协议路径。
+- 应答校验改用无符号事务 ID 与正确的 opcode 掩码；一次诊断复用单个 SOCKS5 UDP
+  关联覆盖全部候选，并用代次标记阻止旧 worker 回注过期结果。
 
-**对反作弊友好的传输（PC）**
-- 所有进程 —— 包括反作弊/受保护进程 —— 走完全相同的 relay：只有内核级捕获与反射，无 DLL 注入、无系统代理、无虚拟网卡、无按流标记；线上流量特征与普通 relay 流量无异。
-- `RelayMode` 策略：`0`（默认）全 relay；`1`/`2` 可选按进程分流；`linkhelm_direct_exes.txt` 扩展进程名单。
+**运行效率**
+- 共享子进程执行器（netsh / 服务 / 路由）统一有界排水、超时与退出码，替代多处
+  重复的启动等待代码。
+- 统计字段表驱动、UI 控件与字体缓存、手机端拒绝路径不再整表复制 metrics()；
+  每个握手阶段由单一单调截止时间约束，警告按类别限频。
 
-**手机存活看门狗（PC，新增）**
-- 独立监视线程每 10 秒用一次真实 SOCKS5 CONNECT 到公网 DNS 探测 —— 覆盖"App 被关""走远/无信号""蜂窝断网"三种场景，`tcp=0`（无活跃流）时同样探测。
-- 连续 3 次失败即自动断开；UI 复位为"未连接"，不自动重连（手动重连即可恢复）。`PhoneLiveness=0` 可关闭；`ProbeIntervalSec` / `ProbeStrikes` 可调。
-
-**其它（PC）**
-- Steam++ / Watt Toolkit 共存：回环流量永不被捕获；加速器上游走同一条透明 relay（系统代理与 Hosts 模式均可用）。
-- 可选流水线 SOCKS5 握手（`FastHandshake=1`，默认关闭）—— greeting＋认证＋CONNECT 合并为一次发送；对手机端定长读取协议安全。
-- 减少日志：周期统计 30 秒 → 60 秒。
-- Bugfix：修正开机自启动注册表路径的转义错误。
+**统计与日志口径**
+- 目标侧失败（上游超时 / 拒绝 / 不可达）与代理链路异常（手机不可达、认证、
+  协议）分开计数。
+- 取消的拨号 —— 包括拨号成功但被 Stop 抢先 —— 计为取消，不计入建连失败。
+- 默认日志只输出周期汇总（`connected`、`upstream_fail`、`cancelled`、
+  `proxy_error`、`admission_reject`），逐流原因保留在详细日志。
 
 **Android**
-- versionName v0.5.0，versionCode 78。手机端 SOCKS5 Host 数据面与主线宿主应用一致未改；APK 由 CI 用与主线相同的 keystore 签名。
+- versionName **v0.6.0**，versionCode 91。手机端 SOCKS5 Host 数据面与签名身份
+  与主线应用一致。
 
-**验证（如实范围）**
-- PC：干净编译；自测 17/17；路由/存活策略专项 16/16；真机 SOCKS5 CONNECT + UDP ASSOCIATE 探测与存活探测均对在线手机实测（在线 → ONLINE，不可路由地址 → OFFLINE）。
-- WinDivert 驱动层本身只由目标 PC 上的 `tests/driver_probe.exe`（需管理员）判定。
+**验证**
+- PC：语法检查通过；自测 **40/40**；中继策略测试 **15/15**；主程序链接成功。
+- Android：`assembleRelease` 成功；APK 以 v2/v3 方案签名并验证通过。
+- 驱动层与真机验收仍由使用者自行完成（`driver_probe.exe`、真机运行）。
 
-### beta0.4.0 — 基线 tag：修复"错杀好链接"（控制面超时 15 秒）+ 删除冗余重试 + 日志再减量 + 共享签名身份
+### v0.5.0 — 基线版本
 
-**"偶尔错杀好链接"的根因（真机日志实锤）。**
-PC 控制面在 SOCKS5 控制 socket 上设 `SO_RCVTIMEO = 6000 ms`，而手机上游拨号预算是 `connectTimeoutMs = 15000 ms`（`ProxyServer.kt`）。一段 6~15 秒才完成的慢拨号，会在第 6 秒被 PC 精确 RST 掉，报 `CONNECT_REPLY_MISSING [WSA 10060]` —— 即 PC 杀死了一条手机本来能拨通的连接。这是真机日志里 `TCP fail` 高企的主要来源。
+**DNS（PC，完全应用内；系统 DNS 不动）**
+- WinDivert 拦截 UDP:53 并经 SOCKS5 TCP DNS 转发；不碰 netsh、不改网卡、无需
+  还原（`SystemDnsProxy=1` 保留旧回环行为）。
+- 应用内 DNS 应答缓存（TTL 限幅 30–300 秒、改写事务 ID、负面应答不缓存、重连
+  清空）。
+- DNS 连接池：最多 8 条健康 SOCKS5 长连接跨查询复用，含空闲重拨，替代每查询
+  建连的方式。
 
-**PC — 控制面时序**
-- `exp_socks5.cpp`（`DialWithTimeout`）控制面接收超时 `6000 ms → 15000 ms`，对齐手机 15 秒上游拨号预算。应用自身的 SYN 重传就是天然重试，单次阻塞拨号即可覆盖手机完整拨号窗口。
-- 删除 `exp_engine.cpp` `TcpWorker` 里冗余的 2 次重试循环。单次阻塞拨号已足够；原先的重试只会把我们正要拯救的慢链路占槽时间翻倍。
+**传输（PC）**
+- 所有进程（含受保护进程）走完全相同的 relay：只有内核级捕获与本地反射，无 DLL
+  注入、无系统代理、无虚拟网卡、无按流标记。`RelayMode` 提供可选按进程分流，
+  `linkhelm_direct_exes.txt` 扩展进程名单。
+- 手机存活看门狗：独立线程每 10 秒用真实 SOCKS5 CONNECT 探测手机，连续 3 次失败
+  将 UI 复位为"未连接"且不自动重连；`PhoneLiveness=0` 可关闭。
+- Steam++ / Watt Toolkit 共存；可选流水线握手（`FastHandshake=1`，默认关闭）；
+  周期统计 60 秒。
 
-**PC — 日志**
-- `StatsIntervalSec` 默认保持 30 秒（30 秒 `WarnLog` 限频保留）。15 秒控制预算下，慢但有效的拨号不再被计为失败，逐流失败噪音进一步下降。
+**Android**
+- versionName v0.5.0，versionCode 78，由 CI 用与主线相同的 keystore 签名。
 
-**Android — 签名**
-- 本地构建 UNSIGNED，由 CI 用**与主 LinkHelm 相同的 keystore**（`linkhelm_repo/ci/debug.keystore`，别名 `androiddebugkey`，SHA-256 `9E:48:BA:9F:…:C4:B1`）签名。共享 LinkHelm 开发者身份，"开发者身份未验证"警告不再适用。versionCode 68，versionName beta0.4.0。
-
-**验证（本机，如实范围）**
-- PC：`cmake --build` 干净通过；自测 17/17（beta0.4.0）；exe 内含 4 处 `beta0.4.0`。
-- Android：`assembleRelease` BUILD SUCCESSFUL；`apksigner` 确认 Signer#1 SHA-256 与 1.1.3 APK 完全一致。
-- 端到端本机未复现（手机离线、WinDivert 需管理员）。
-
-> 更早的内部迭代版本从未公开发布，此处有意不展开说明 —— 详见 git 历史。
 
 ---
 
@@ -199,7 +200,7 @@ LinkHelm-exp 是 LinkHelm 的实验分支，开发与维护都来自作者的个
 LinkHelm-exp 是 [LinkHelm](https://github.com/jak21117-maker/LinkHelm) 的实验分支。数据面基于以下开源项目研究、改造并落地：
 
 - **WinDivert**（basil00，LGPL-2.1/GPL-2.0 双许可）—— 本分支赖以运行的内核级捕获/回注基础：https://reqrypt.org/windivert.html · https://github.com/basil00/WinDivert
-- **okatodev/wfp-divert**（MIT）—— TCP 反射方案来源；源码快照随仓库分发于 `wfp-divert-ref/`：https://github.com/okatodev/wfp-divert
+- **okatodev/wfp-divert**（MIT）—— 本分支研究的 TCP 反射方案来源：https://github.com/okatodev/wfp-divert
 - **InterceptSuite/ProxyBridge**（MIT）—— relay 架构参考：TCP NAT/conntrack 生命周期、按真实端点的 underlay 排除、自适应并发：https://github.com/InterceptSuite/ProxyBridge
 
 手机端 SOCKS5 Host 是主线 LinkHelm 宿主应用 —— 100% 未改动。

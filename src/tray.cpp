@@ -8,7 +8,6 @@ namespace linkhelm {
 
 static HICON DrawBrandIcon(int S);
 
-// beta1.0.85: brand icon drawn in code — same look as the py app's PIL icon
 // (rounded blue tile + white helmet circle + visor bar). No external file.
 static HICON DrawBrandIcon(int S) {
     HDC dc = GetDC(nullptr);
@@ -65,7 +64,6 @@ Tray::Tray(HWND hwnd, HINSTANCE inst, const std::wstring& tip)
     nid_.uID = kTrayUid;
     nid_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid_.uCallbackMessage = kTrayMessage;
-    // beta1.0.85 brand icon (drawn, matches the py app's tray look)
     HICON brand = MakeBrandIcon();
     nid_.hIcon = brand ? brand : LoadIconW(nullptr, IDI_APPLICATION);
     wcsncpy_s(nid_.szTip, tip.c_str(), _TRUNCATE);

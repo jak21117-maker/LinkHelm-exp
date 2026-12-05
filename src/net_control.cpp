@@ -1,4 +1,5 @@
 // LinkHelm — Windows network control (see net_control.h).
+#include "textconv.h"
 #include "net_control.h"
 
 #define _WIN32_WINNT 0x0601
@@ -14,6 +15,7 @@
 #include <oleauto.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cctype>
 #include <cwctype>
 #include <fstream>
@@ -29,15 +31,9 @@ constexpr unsigned long kIfTypeTunnel = 131;         // IF_TYPE_TUNNEL
 constexpr unsigned long kIfTypePropVirtual = 53;     // LinkHelm-IwIP
 constexpr unsigned long kIfTypeWifi = 71;            // IF_TYPE_IEEE80211
 
-std::wstring Utf16(const std::string& s) {
-    if (s.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
-    std::wstring out((size_t)n, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), out.data(), n);
-    return out;
-}
+// Shared converter (linkhelm::FromUtf8); the reference keeps call sites.
+std::wstring (&Utf16)(const std::string&) = FromUtf8;
 
-// beta1.0.71 GBK fix: netsh on zh-CN Windows emits GBK (CP936), not UTF-8.
 // Decoding it as UTF-8 silently produced mojibake and the parsers matched
 // nothing. Try strict UTF-8 first; any invalid sequence falls back to the
 // system ANSI code page — the same try/except ladder as python's
@@ -71,7 +67,6 @@ std::string Utf8(const std::wstring& w) {
 }
 
 std::wstring Lower(std::wstring s) {
-    // beta1.0.85 crash fix: std::towlower via static-libstdc++ + gc-sections
     // corrupted iteration state here (segv on the 2nd range-for element);
     // the Win32 char-mapping API is immune to that. Same semantics.
     if (!s.empty()) CharLowerBuffW(&s[0], (DWORD)s.size());
@@ -95,22 +90,19 @@ bool StartsWithFamily(const std::wstring& name, const std::wstring& base) {
 
 }  // namespace
 
-bool RunCommand(const std::wstring& cmd, std::string* out) {
-    SECURITY_ATTRIBUTES sa{};
-    sa.nLength = sizeof(sa);
-    sa.bInheritHandle = TRUE;
+bool RunChild(const std::wstring& cmd, bool inherit_err, DWORD timeout_ms,
+              std::string* out, DWORD* exit_code) {
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     HANDLE r = nullptr, w = nullptr;
     if (!CreatePipe(&r, &w, &sa, 0)) return false;
     SetHandleInformation(r, HANDLE_FLAG_INHERIT, 0);
-
     STARTUPINFOW si{};
-    PROCESS_INFORMATION pi{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    si.hStdOutput = w;
-    si.hStdError = w;
     si.wShowWindow = SW_HIDE;
-
+    si.hStdOutput = w;
+    if (inherit_err) si.hStdError = w;
+    PROCESS_INFORMATION pi{};
     std::vector<wchar_t> cmdline(cmd.begin(), cmd.end());
     cmdline.push_back(L'\0');
     if (!CreateProcessW(nullptr, cmdline.data(), nullptr, nullptr, TRUE,
@@ -121,57 +113,48 @@ bool RunCommand(const std::wstring& cmd, std::string* out) {
     }
     CloseHandle(w);
     CloseHandle(pi.hThread);
-
+    // One absolute monotonic deadline covers spawn + every drain slice.
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(timeout_ms);
     std::string buf;
     char tmp[4096];
-    DWORD read = 0;
-    while (ReadFile(r, tmp, sizeof(tmp), &read, nullptr) && read > 0) {
-        buf.append(tmp, read);
+    bool finished = false;
+    for (;;) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count();
+        if (left <= 0) break;
+        const DWORD slice = static_cast<DWORD>(std::min<int64_t>(left, 200));
+        const DWORD wr = WaitForSingleObject(pi.hProcess, slice);
+        if (wr == WAIT_OBJECT_0) { finished = true; break; }
+        if (wr == WAIT_FAILED) break;
+        DWORD avail = 0;
+        for (int i = 0; i < 16 &&
+             PeekNamedPipe(r, nullptr, 0, nullptr, &avail, nullptr) &&
+             avail > 0; ++i) {
+            DWORD got = 0;
+            if (!ReadFile(r, tmp, sizeof(tmp), &got, nullptr) || got == 0)
+                break;
+            buf.append(tmp, got);
+            avail = 0;
+        }
     }
+    if (!finished) {
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 1000);  // reap before reading the code
+    }
+    DWORD code = 0;
+    GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(r);
-    WaitForSingleObject(pi.hProcess, 15000);
     CloseHandle(pi.hProcess);
     if (out) *out = buf;
-    return true;
+    if (exit_code) *exit_code = code;
+    return true;   // spawned; exit code + partial output tell the rest
 }
 
-std::vector<AdapterInfo> AdapterCensus() {
-    std::vector<AdapterInfo> out;
-    ULONG size = 0;
-    if (GetAdaptersAddresses(AF_UNSPEC, 0, nullptr, nullptr, &size) !=
-        ERROR_BUFFER_OVERFLOW) {
-        return out;
-    }
-    std::vector<char> buf(size);
-    auto* addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
-    if (GetAdaptersAddresses(AF_UNSPEC, 0, nullptr, addrs, &size) != NO_ERROR) {
-        return out;
-    }
-    for (auto* p = addrs; p != nullptr; p = p->Next) {
-        AdapterInfo info;
-        if (p->FriendlyName) info.name = p->FriendlyName;
-        else if (p->Description) info.name = p->Description;
-        info.type = p->IfType;
-        info.is_tun = (p->IfType == kIfTypeTunnel || p->IfType == kIfTypePropVirtual);
-        info.is_wifi = (p->IfType == kIfTypeWifi);
-        out.push_back(info);
-    }
-    return out;
-}
-
-std::wstring CensusLine(const std::vector<AdapterInfo>& adapters) {
-    std::wstring tuns, wifis;
-    int tun_n = 0, wifi_n = 0;
-    for (const auto& a : adapters) {
-        if (a.is_tun) { ++tun_n; if (!tuns.empty()) tuns += L"/"; tuns += a.name; }
-        if (a.is_wifi) { ++wifi_n; if (!wifis.empty()) wifis += L"/"; wifis += a.name; }
-    }
-    if (tuns.empty()) tuns = L"\u65e0";
-    if (wifis.empty()) wifis = L"\u65e0";
-    wchar_t buf[512];
-    swprintf_s(buf, L"\u7f51\u5361\u666e\u67e5\uff1a\u5171 %zu \u4e2a\uff08TUN %d\uff1a%s\uff1bWi-Fi %d\uff1a%s\uff09",
-               adapters.size(), tun_n, tuns.c_str(), wifi_n, wifis.c_str());
-    return buf;
+bool RunCommand(const std::wstring& cmd, std::string* out) {
+    DWORD code = 1;
+    if (!RunChild(cmd, true, 15000, out, &code)) return false;
+    return code == 0;   // timeout yields a terminated process -> code 1
 }
 
 int SweepStaleWlanProfiles(const std::wstring& base_name) {
@@ -262,88 +245,7 @@ int SweepStaleWlanProfiles(const std::wstring& base_name) {
     return removed;
 }
 
-HostsReport InspectHosts() {
-    HostsReport rep;
-    wchar_t windir[MAX_PATH]{};
-    GetWindowsDirectoryW(windir, MAX_PATH);
-    rep.path = std::wstring(windir) + L"\\System32\\drivers\\etc\\hosts";
-    std::ifstream fin(rep.path.c_str(), std::ios::binary);
-    if (!fin) return rep;
-    std::string raw((std::istreambuf_iterator<char>(fin)),
-                    std::istreambuf_iterator<char>());
-    rep.size = (long long)raw.size();
-    // Count UTF-8 BOM sequences EF BB BF anywhere in the file.
-    for (size_t i = 0; i + 2 < raw.size(); ++i) {
-        if ((unsigned char)raw[i] == 0xEF && (unsigned char)raw[i + 1] == 0xBB &&
-            (unsigned char)raw[i + 2] == 0xBF) {
-            ++rep.bom_count;
-        }
-    }
-    std::string line;
-    for (char c : raw) {
-        if (c == '\n') {
-            while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
-            if (!line.empty() && line[0] != '#') rep.active_entries.push_back(line);
-            line.clear();
-        } else {
-            line.push_back(c);
-        }
-    }
-    if (!line.empty() && line[0] != '#') rep.active_entries.push_back(line);
-    return rep;
-}
-
-bool RepairHostsBom() {
-    wchar_t windir[MAX_PATH]{};
-    GetWindowsDirectoryW(windir, MAX_PATH);
-    std::wstring path = std::wstring(windir) + L"\\System32\\drivers\\etc\\hosts";
-    std::ifstream fin(path.c_str(), std::ios::binary);
-    if (!fin) return false;
-    std::string raw((std::istreambuf_iterator<char>(fin)),
-                    std::istreambuf_iterator<char>());
-    fin.close();
-    std::string cleaned;
-    cleaned.reserve(raw.size());
-    for (size_t i = 0; i < raw.size();) {
-        if (i + 2 < raw.size() && (unsigned char)raw[i] == 0xEF &&
-            (unsigned char)raw[i + 1] == 0xBB && (unsigned char)raw[i + 2] == 0xBF) {
-            i += 3;  // strip the BOM only — no entry is added/removed
-            continue;
-        }
-        cleaned.push_back(raw[i++]);
-    }
-    if (cleaned == raw) return true;
-    std::ofstream fout(path.c_str(), std::ios::binary | std::ios::trunc);
-    if (!fout) return false;
-    fout.write(cleaned.data(), (std::streamsize)cleaned.size());
-    fout.close();
-    return true;
-}
-
-bool ReadSystemProxy(bool* enabled, std::wstring* server) {
-    HKEY key = nullptr;
-    LONG rc = RegOpenKeyExW(
-        HKEY_CURRENT_USER,
-        L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
-        0, KEY_READ, &key);
-    if (rc != ERROR_SUCCESS) return false;
-    DWORD val = 0, type = 0, size = sizeof(val);
-    if (RegQueryValueExW(key, L"ProxyEnable", nullptr, &type, (LPBYTE)&val,
-                         &size) == ERROR_SUCCESS) {
-        *enabled = val != 0;
-    }
-    wchar_t buf[512]{};
-    size = sizeof(buf);
-    if (RegQueryValueExW(key, L"ProxyServer", nullptr, &type, (LPBYTE)buf,
-                         &size) == ERROR_SUCCESS) {
-        *server = buf;
-    }
-    RegCloseKey(key);
-    return true;
-}
-
 // ---------------------------------------------------------------------------
-// beta1.0.71 — NLM COM, hand-declared. The vtable slot numbers below were
 // verified LIVE from python (ctypes) on this machine before being ported:
 // every interface here derives from IDispatch (7 slots), so the first custom
 // method sits at slot 7. INetwork: GetName=7, SetName=8,
@@ -585,12 +487,7 @@ int SweepGhostNetworks(
 
 namespace {
 
-// NCSI probe registry values. beta1.0.82: healed to the MICROSOFT DEFAULTS
-// and left there for the whole session — the old Baidu redirect (1.0.71..
-// 1.0.81) was disproven live: with the tunnel up the Microsoft endpoints
 // answer through the phone's upstream, and the flyout only showed "Internet"
-// again once the values went back to Microsoft defaults. Nothing is swapped
-// per-session anymore, so RestoreNcsiProbe() is a no-op kept for callers.
 const wchar_t* kNcsiKeyPath =
     L"SYSTEM\\CurrentControlSet\\Services\\NlaSvc\\Parameters\\Internet";
 const wchar_t* kNcsiValues[7] = {
@@ -624,7 +521,6 @@ bool SetDomesticNcsiProbe(
         }
         return false;
     }
-    // beta1.0.82: heal to Microsoft defaults — only write when a value
     // differs (leftover Baidu redirect from 1.0.71..1.0.81 gets cleaned).
     bool changed = false;
     for (int i = 0; i < 7; ++i) {
@@ -677,16 +573,13 @@ void RestartNlasvc(const std::function<void(const std::wstring&)>& log_fn) {
 
 bool RestoreNcsiProbe(
     const std::function<void(const std::wstring&)>& log_fn) {
-    // beta1.0.82: no-op — probe values stay at Microsoft defaults for the
     // whole session (kept so existing exit paths don't need rewriting).
     (void)log_fn;
     return false;
 }
 
 // ---------------------------------------------------------------------------
-// beta1.0.8 — EnableActiveProbing heal (the flyout display bug, part 2).
 // A 0 here is almost never a user choice: it is the leftover of the old
-// beta1.0.55 session pause, and it survives crashes forever. With probing
 // off, NLA validates nothing and every network — including a working
 // tunnel — is labelled "无法访问 Internet". Snapshot -> force ON -> restore.
 // ---------------------------------------------------------------------------

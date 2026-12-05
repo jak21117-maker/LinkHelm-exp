@@ -1,16 +1,3 @@
-// LinkHelm Desktop — native C++ entry point (C++ rewrite P1/P2).
-//
-// Why this exists: the Tkinter build wedged on any blocking call (single UI
-// thread + GIL) and lost its tray whenever the packaging venv lacked pystray.
-// Here every network/probe operation runs on a worker thread and posts its
-// result to the window; the tray is a plain Shell_NotifyIcon that cannot be
-// "missing from the build".
-//
-// LinkHelm-exp beta0.3.1 — experimental transparent data plane.
-// The store-boost page is REMOVED; pages: Connect (WinDivert+SOCKS5 engine,
-// ICS sharing) and Share/Transfer (file transfer assistant). No Wintun, no
-// lwIP, no virtual adapter: the phone's SOCKS5 host is reached directly over
-// Wi-Fi Direct and WinDivert redirects host traffic to it.
 #define _WIN32_WINNT 0x0601
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
@@ -26,6 +13,7 @@
 #include <cctype>
 #include <deque>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <atomic>
 #include <mutex>
@@ -33,11 +21,15 @@
 #include <thread>
 #include <vector>
 
+#include "textconv.h"
 #include "file_transfer.h"
 #include "ft_receiver.h"
 #include "net_control.h"
 #include "tray.h"
 #include "exp_engine.h"
+
+// One version constant for the window title and the About dialog.
+#define LH_VERSION_W L"v0.6.0"
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "shell32.lib")
@@ -105,10 +97,6 @@ struct App {
     // LinkHelm-exp: connect double-click guard (engine start is not reentrant)
     std::atomic<bool> conn_busy{false};
 
-    // beta1.1.2: reconnect governor + single-shot quit guard.
-    // auto-reconnect used to be a dead setting (the checkbox wrote a file
-    // nobody read), so a link flap just sat there while the user hammered
-    // Connect. Now a failed connect is retried with a hard 10-strike cap.
     std::atomic<bool> abort_reconnect{false};
     std::atomic<bool> reconnect_busy{false};
     std::atomic<int>  connect_fail_streak{0};
@@ -121,9 +109,6 @@ App g_app;
 // to window titles and the main labels after a restart).
 bool g_lang_zh = false;
 
-// beta1.0.85 dark theme (user screenshot palette): deep charcoal background,
-// blue accent, white text.
-// beta1.0.86: the REAL LinkHelm palette (py 1.0.52 dark tuple)
 constexpr COLORREF kBg = RGB(16, 24, 39);        // #101827
 constexpr COLORREF kCard = RGB(27, 38, 56);      // #1B2638
 constexpr COLORREF kText = RGB(240, 245, 252);   // #F0F5FC
@@ -136,22 +121,10 @@ const wchar_t* TR(const wchar_t* en, const wchar_t* zh) {
     return g_lang_zh ? zh : en;
 }
 
-std::wstring Utf16(const std::string& s) {
-    if (s.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
-    std::wstring out((size_t)n, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), out.data(), n);
-    return out;
-}
-std::string Utf8(const std::wstring& w) {
-    if (w.empty()) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(),
-                                nullptr, 0, nullptr, nullptr);
-    std::string out((size_t)n, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), out.data(), n,
-                        nullptr, nullptr);
-    return out;
-}
+// Shared converters live in exp_engine.cpp (linkhelm::ToUtf8/FromUtf8);
+// these references keep the historical call-site names.
+std::wstring (&Utf16)(const std::string&) = linkhelm::FromUtf8;
+std::string (&Utf8)(const std::wstring&) = linkhelm::ToUtf8;
 
 std::wstring GetText(HWND h) {
     int len = GetWindowTextLengthW(h);
@@ -161,15 +134,6 @@ std::wstring GetText(HWND h) {
     return out;
 }
 
-// beta1.0.95 crash-hardening: worker threads call Log()/SetWindowTextW/
-// EnableWindow on app windows. A destroyed (or half-destroyed) HWND makes
-// those calls fail benignly on USER32, but cross-thread SendMessageW to a
-// LISTBOX mid-destruction is a real crash source (window proc already gone).
-// Guard with IsWindow + cap the log at 400 entries BEFORE adding.
-// beta1.0.96 anti-freeze: Log() used to SendMessageW straight from worker
-// threads — every log line blocked its worker on the UI pump, and during
-// busy periods the pending cross-thread SendMessages serialized into
-// visible UI lag ("首页卡顿"). Logs are now queued and drained by a single
 // posted message, so workers never wait on the UI thread.
 static std::mutex g_log_mtx;
 static std::deque<std::wstring> g_log_q;
@@ -222,8 +186,6 @@ void DrainLogQueue() {
     if (n > 0) SendMessageW(g_app.log_box, LB_SETTOPINDEX, n - 1, 0);
 }
 
-// beta1.0.95: guarded UI helpers — every SetWindowTextW/EnableWindow from a
-// worker thread goes through these, so a window destroyed mid-flight can
 // never crash the app (field: "太容易崩").
 void UiText(HWND h, const wchar_t* s) {
     if (h && IsWindow(h)) SetWindowTextW(h, s);
@@ -232,19 +194,9 @@ void UiEnable(HWND h, BOOL on) {
     if (h && IsWindow(h)) EnableWindow(h, on);
 }
 
-std::string WideToUtf8(const std::wstring& w) {
-    if (w.empty()) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(),
-                                nullptr, 0, nullptr, nullptr);
-    std::string out((size_t)n, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), out.data(), n,
-                        nullptr, nullptr);
-    return out;
-}
 
 // beta0.3.1: engine runtime LOGS are English-only, but the engine's state
 // callback paints the UI status label. Keep that label bilingual so a Chinese
-// UI does not regress to English just because the log language was fixed.
 static std::wstring LocalizeStatus(const std::wstring& m) {
     if (!g_lang_zh) return m;
     struct Pair { const wchar_t* en; const wchar_t* zh; };
@@ -267,30 +219,58 @@ static std::wstring LocalizeStatus(const std::wstring& m) {
     return m;
 }
 
-void SetStatus(const std::wstring& text) {
-    // LinkHelm-exp: the accel page's status label is gone; engine progress
-    // lands on the connect-page status line.
-    if (g_app.conn_status) UiText(g_app.conn_status, text.c_str());
+static void MarkAccent(HWND h);   // defined with the owner-draw section below
+
+// Fonts are cached by (pixel height, weight) — several labels share each
+// face, and WM_DESTROY releases the whole cache.
+static std::map<std::pair<int, int>, HFONT> g_font_cache;
+static HFONT CachedFont(int height, int weight) {
+    HFONT& f = g_font_cache[{height, weight}];
+    if (!f)
+        f = CreateFontW(height, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET,
+                        0, 0, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
+                        L"Segoe UI");
+    return f;
 }
-
-// ---------------- (store-boost helpers + subscription/latency/node
-//  workers deleted for LinkHelm-exp) ----------------
-
-HWND MakeButton(HWND parent, const wchar_t* text, int x, int y, int w, int h,
-                int id) {
-    return CreateWindowW(L"BUTTON", text, WS_TABSTOP | WS_VISIBLE | WS_CHILD,
-                         x, y, w, h, parent, (HMENU)(INT_PTR)id, g_app.inst, nullptr);
+static void ReleaseUiFonts() {
+    for (auto& kv : g_font_cache)
+        if (kv.second) DeleteObject(kv.second);
+    g_font_cache.clear();
 }
 
 HWND MakeLabel(HWND parent, const wchar_t* text, int x, int y, int w, int h) {
     HWND label = CreateWindowW(L"STATIC", text, WS_VISIBLE | WS_CHILD, x, y,
                                w, h, parent, nullptr, g_app.inst, nullptr);
     // beta1.0.87: bigger, less cramped (user feedback)
-    static HFONT f = CreateFontW(17, 0, 0, 0, FW_NORMAL, 0, 0, 0,
-                                 DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY,
-                                 DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    SendMessageW(label, WM_SETFONT, (WPARAM)f, TRUE);
+    SendMessageW(label, WM_SETFONT, (WPARAM)CachedFont(17, FW_NORMAL), TRUE);
     return label;
+}
+
+// Bigger/bold static text (page headers, card titles, badges).
+HWND MakeTitle(HWND parent, const wchar_t* text, int x, int y, int w, int h,
+               int px, int weight) {
+    HWND c = CreateWindowW(L"STATIC", text, WS_CHILD | WS_VISIBLE, x, y, w, h,
+                           parent, nullptr, g_app.inst, nullptr);
+    SendMessageW(c, WM_SETFONT, (WPARAM)CachedFont(px, weight), TRUE);
+    return c;
+}
+
+// Single-line EDIT boilerplate: WS_VISIBLE | WS_CHILD plus per-control extras.
+HWND MakeEdit(HWND parent, const wchar_t* text, int x, int y, int w, int h,
+              int id = 0, DWORD extra = ES_AUTOHSCROLL) {
+    return CreateWindowW(L"EDIT", text, WS_VISIBLE | WS_CHILD | extra,
+                         x, y, w, h, parent, (HMENU)(INT_PTR)id, g_app.inst,
+                         nullptr);
+}
+
+// BUTTON boilerplate: full style list is passed through (radio WS_GROUP,
+// owner-draw, WS_DISABLED variants stay explicit); accent marking optional.
+HWND MakeBtn(HWND parent, const wchar_t* text, DWORD style, int x, int y,
+             int w, int h, int id, bool accent = false) {
+    HWND b = CreateWindowW(L"BUTTON", text, style, x, y, w, h, parent,
+                           (HMENU)(INT_PTR)id, g_app.inst, nullptr);
+    if (accent) MarkAccent(b);
+    return b;
 }
 
 
@@ -312,19 +292,12 @@ static void AddCard(HWND page, int x, int y, int w, int h) {
     g_cards.push_back(c);
 }
 static void PaintCards(HWND h) {
-    PAINTSTRUCT ps;
     HDC dc = GetDC(h);
-    RECT full;
-    GetClientRect(h, &full);
     for (auto& c : g_cards) {
         if (c.page != h) continue;
         HRGN rg = CreateRoundRectRgn(c.rc.left, c.rc.top, c.rc.right + 1,
                                      c.rc.bottom + 1, 10, 10);
-        // beta1.1.3: the system erases a plain rectangle before our rounded
-        // fill, leaving four bright "[" / "]" corners outside the radius.
         // Only repaint those four corner squares -- filling the WHOLE card
-        // rect (first attempt) painted over every child control = blue
-        // screen. Controls start >=14px inside the card, so 10px is safe.
         const int rad = 10;
         RECT corners[4] = {
             {c.rc.left, c.rc.top, c.rc.left + rad, c.rc.top + rad},
@@ -369,9 +342,6 @@ static bool DrawDarkCtl(DRAWITEMSTRUCT* d) {
     if (d->CtlType != ODT_BUTTON) return false;
     // beta1.1.3: same corner-bracket fix for owner-draw buttons. Windows
     // erases the button rect (white) first; our rounded fill covered only
-    // the middle, leaving four bright corners on the top tab strip.
-    // ONLY the four corners are repainted (8px radius) -- never the whole
-    // rect, or the button label / page content gets wiped out.
     {
         HWND par = GetParent(d->hwndItem);
         bool onPage = (par == g_app.page_conn || par == g_app.page_share);
@@ -515,10 +485,6 @@ static LRESULT CALLBACK PageProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return TRUE;
         }
         case WM_COMMAND:
-            // beta1.0.86 fix: children of the page (all cards' buttons,
-            // combos, edits) notify THIS window; forward to the main window
-            // so WndProc's handlers actually run. Without this every button
-            // inside a page was dead.
             SendMessageW(GetParent(h), WM_COMMAND, w, l);
             return 0;
         case WM_CTLCOLORBTN: {
@@ -558,26 +524,51 @@ static LRESULT CALLBACK PageProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 std::wstring RunPowerShell(const std::wstring& script, DWORD timeoutMs = 15000);
 
+// Hotspot tag extraction, shared by the prefill thread and the start worker.
+// First match, trailing CR/space trimmed — byte-identical to the previous
+// inline lambdas (8 inputs x 5 tags verified offline).
+std::wstring TagValue(const std::wstring& rep, const wchar_t* tag) {
+    const auto pos = rep.find(tag);
+    if (pos == std::wstring::npos) return {};
+    const auto start = pos + wcslen(tag);
+    const auto end = rep.find(L'\n', start);
+    auto v = rep.substr(start, end == std::wstring::npos ? end : end - start);
+    while (!v.empty() && (v.back() == L'\r' || v.back() == L' '))
+        v.pop_back();
+    return v;
+}
+
+// WinRT hotspot manager prefix shared by every tethering probe (profile
+// lookup + manager creation); each call appends its own body.
+const wchar_t* kPsManager =
+    L"$p=[Windows.Networking.Connectivity.NetworkInformation,"
+    L"Windows.Networking.Connectivity,ContentType=WindowsRuntime]"
+    L"::GetInternetConnectionProfile();\n"
+    L"if($p){$m=[Windows.Networking.NetworkOperators."
+    L"NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,"
+    L"ContentType=WindowsRuntime]::CreateFromConnectionProfile($p);\n";
+std::wstring PsStateProbe(bool sleep_first) {
+    return (sleep_first ? L"Start-Sleep -Seconds 2;" : L"") +
+        std::wstring(kPsManager) +
+        L"Write-Output ('STATE:'+$m.TetheringOperationalState.ToString())}\n";
+}
+
 void BuildUi(HWND hwnd) {
     // ---- tab strip (pages mirror the py app: 连接 / 共享传输 / 加速) ----
-    g_app.tab_conn = CreateWindowW(L"BUTTON", TR(L"Connect", L"连接"),
+    g_app.tab_conn = MakeBtn(hwnd, TR(L"Connect", L"连接"),
         WS_VISIBLE | WS_CHILD | BS_AUTORADIOBUTTON | BS_OWNERDRAW | WS_GROUP,
-        12, 8, 92, 26, hwnd, (HMENU)(INT_PTR)Ctl::TabConn, g_app.inst, nullptr);
-    g_app.tab_share = CreateWindowW(L"BUTTON", TR(L"Share/Transfer", L"共享传输"),
+        12, 8, 92, 26, (int)Ctl::TabConn);
+    g_app.tab_share = MakeBtn(hwnd, TR(L"Share/Transfer", L"共享传输"),
         WS_VISIBLE | WS_CHILD | BS_AUTORADIOBUTTON | BS_OWNERDRAW,
-        112, 8, 150, 26, hwnd, (HMENU)(INT_PTR)Ctl::TabShare, g_app.inst, nullptr);
+        112, 8, 150, 26, (int)Ctl::TabShare);
     // LinkHelm-exp: Store Boost tab deleted (pages: Connect / Share-Transfer)
     SendMessageW(g_app.tab_conn, BM_SETCHECK, BST_CHECKED, 0);
-    g_app.settings_btn = CreateWindowW(L"BUTTON",
-        TR(L"Settings", L"设置"),
+    g_app.settings_btn = MakeBtn(hwnd, TR(L"Settings", L"设置"),
         WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
-        kWidth - 104, 8, 88, 26, hwnd,
-        (HMENU)(INT_PTR)Ctl::SettingsBtn, g_app.inst, nullptr);
-    g_app.about_btn = CreateWindowW(L"BUTTON",
-        TR(L"About", L"声明"),
+        kWidth - 104, 8, 88, 26, (int)Ctl::SettingsBtn);
+    g_app.about_btn = MakeBtn(hwnd, TR(L"About", L"声明"),
         WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
-        kWidth - 204, 8, 92, 26, hwnd,
-        (HMENU)(INT_PTR)Ctl::AboutBtn, g_app.inst, nullptr);
+        kWidth - 204, 8, 92, 26, (int)Ctl::AboutBtn);
 
     // ---- page containers ----
     g_app.page_conn = CreateWindowW(L"LhPage", L"",
@@ -591,105 +582,56 @@ void BuildUi(HWND hwnd) {
 
     // page header (py style: big bold title + client badge)
     HWND pc = g_app.page_conn;
-    HWND title = CreateWindowW(L"STATIC",
-        TR(L"Connect & Share", L"连接与共享"),
-        WS_CHILD | WS_VISIBLE, 16, 6, 300, 30, pc, nullptr, g_app.inst,
-        nullptr);
-    // bigger bold font for the header
-    {
-        HFONT f = CreateFontW(24, 0, 0, 0, FW_BOLD, 0, 0, 0,
-                              DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY,
-                              DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-        SendMessageW(title, WM_SETFONT, (WPARAM)f, TRUE);
-    }
-    HWND badge = CreateWindowW(L"STATIC", L"WINDOWS CLIENT",
-        WS_CHILD | WS_VISIBLE, 470, 10, 120, 20, pc, nullptr, g_app.inst,
-        nullptr);
-    {
-        HFONT f = CreateFontW(13, 0, 0, 0, FW_BOLD, 0, 0, 0,
-                              DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY,
-                              DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-        SendMessageW(badge, WM_SETFONT, (WPARAM)f, TRUE);
-    }
+    MakeTitle(pc, TR(L"Connect & Share", L"连接与共享"),
+              16, 6, 300, 30, 24, FW_BOLD);
+    MakeTitle(pc, L"WINDOWS CLIENT", 470, 10, 120, 20, 13, FW_BOLD);
     int y = 76;  // beta1.0.89: below the 24pt header + badge (was 44 -> stacking)
     // card background painted by PageProc (no child window -> cannot
     // intercept clicks or cover the controls - the 1.0.87 dead-button fix)
     AddCard(pc, 12, y, kWidth - 40, 150);
-    {
-        HWND h = MakeLabel(pc, TR(L"01  INBOUND", L"01  入站连接"),
-                           26, y + 10, 200, 18);
-        HFONT f = CreateFontW(15, 0, 0, 0, FW_BOLD, 0, 0, 0,
-                              DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY,
-                              DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-        SendMessageW(h, WM_SETFONT, (WPARAM)f, TRUE);
-    }
+    MakeTitle(pc, TR(L"01  INBOUND", L"01  入站连接"),
+              26, y + 10, 200, 18, 15, FW_BOLD);
     y += 34;
-    // beta1.1.3 layout: row 1 = Phone IP / Port / Check UDP,
-    // row 2 = User / Password (+ eye). Both rows share the same column
-    // origins so the form reads as a clean grid.
     MakeLabel(pc, TR(L"Phone IP", L"手机IP"), 26, y + 4, 62, 20);
-    g_app.phone_ip = CreateWindowW(L"EDIT", L"192.168.49.1",
-        WS_VISIBLE | WS_CHILD | ES_AUTOHSCROLL, 96, y, 140, 24, pc, nullptr,
-        g_app.inst, nullptr);
+    g_app.phone_ip = MakeEdit(pc, L"192.168.49.1", 96, y, 140, 24);
     MakeLabel(pc, TR(L"Port", L"端口"), 246, y + 4, 40, 20);
-    g_app.phone_port = CreateWindowW(L"EDIT", L"8080",
-        WS_VISIBLE | WS_CHILD | ES_AUTOHSCROLL, 292, y, 60, 24, pc, nullptr,
-        g_app.inst, nullptr);
-    g_app.udp_btn = CreateWindowW(L"BUTTON", TR(L"Check UDP", L"检测UDP"),
+    g_app.phone_port = MakeEdit(pc, L"8080", 292, y, 60, 24);
+    g_app.udp_btn = MakeBtn(pc, TR(L"Check UDP", L"检测UDP"),
         WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
-        460, y - 1, 110, 26, pc, (HMENU)(INT_PTR)Ctl::UdpBtn,
-        g_app.inst, nullptr);
+        460, y - 1, 110, 26, (int)Ctl::UdpBtn);
     int row2 = y + 32;
     MakeLabel(pc, TR(L"User", L"账号"), 26, row2 + 4, 62, 20);
-    g_app.phone_user = CreateWindowW(L"EDIT", L"linkhelm01",
-        WS_VISIBLE | WS_CHILD | ES_AUTOHSCROLL, 96, row2, 140, 24, pc, nullptr,
-        g_app.inst, nullptr);
+    g_app.phone_user = MakeEdit(pc, L"linkhelm01", 96, row2, 140, 24);
     MakeLabel(pc, TR(L"Password", L"密码"), 246, row2 + 4, 62, 20);
-    g_app.phone_pass = CreateWindowW(L"EDIT", L"k7h2m9x4qa",
-        WS_VISIBLE | WS_CHILD | ES_AUTOHSCROLL | ES_PASSWORD, 312, row2, 140, 24,
-        pc, nullptr, g_app.inst, nullptr);
-    g_app.pass_eye = CreateWindowW(L"BUTTON", L"\U0001F441",
+    g_app.phone_pass = MakeEdit(pc, L"k7h2m9x4qa", 312, row2, 140, 24, 0,
+                                ES_AUTOHSCROLL | ES_PASSWORD);
+    g_app.pass_eye = MakeBtn(pc, L"\U0001F441",
         WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
-        460, row2 - 3, 46, 28, pc, (HMENU)(INT_PTR)Ctl::PassEye,
-        g_app.inst, nullptr);
+        460, row2 - 3, 46, 28, (int)Ctl::PassEye);
     SetPropW(g_app.pass_eye, L"lhEye", (HANDLE)1);
     y = row2 + 36;
-    g_app.conn_btn = CreateWindowW(L"BUTTON", TR(L"Connect", L"一键连接"),
+    g_app.conn_btn = MakeBtn(pc, TR(L"Connect", L"一键连接"),
         WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
-        26, y, 270, 32, pc, (HMENU)(INT_PTR)Ctl::ConnBtn,
-        g_app.inst, nullptr);
-    MarkAccent(g_app.conn_btn);
-    g_app.disc_btn = CreateWindowW(L"BUTTON", TR(L"Disconnect", L"断开"),
+        26, y, 270, 32, (int)Ctl::ConnBtn, true);
+    g_app.disc_btn = MakeBtn(pc, TR(L"Disconnect", L"断开"),
         WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
-        306, y, 270, 32, pc, (HMENU)(INT_PTR)Ctl::DiscBtn,
-        g_app.inst, nullptr);
+        306, y, 270, 32, (int)Ctl::DiscBtn);
     UiEnable(g_app.disc_btn, FALSE);
     y += 44;
 
     // ===== 02 SHARING (ICS card) =====
     AddCard(pc, 12, y, kWidth - 40, 148);
-    {
-        HWND h = MakeLabel(pc, TR(L"02  OUTBOUND", L"02  出站分发"),
-                           26, y + 10, 200, 18);
-        HFONT f = CreateFontW(15, 0, 0, 0, FW_BOLD, 0, 0, 0,
-                              DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY,
-                              DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-        SendMessageW(h, WM_SETFONT, (WPARAM)f, TRUE);
-    }
+    MakeTitle(pc, TR(L"02  OUTBOUND", L"02  出站分发"),
+              26, y + 10, 200, 18, 15, FW_BOLD);
     y += 34;
-    // beta1.0.95 ROOT FIX: BS_AUTORADIOBUTTON + BS_OWNERDRAW is unsupported
     // (the radio state machine cannot round-trip through owner-draw — clicks
     // never stuck). Plain radios + dark WM_CTLCOLOR keep the theme; the pill
-    // look is gone but the MODE SWITCHES, which is what matters.
-    g_app.ics_wifi = CreateWindowW(L"BUTTON",
-        TR(L"Wi-Fi Hotspot", L"Wi-Fi 热点"),
-        WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_AUTORADIOBUTTON |
-            WS_GROUP, 26, y, 140, 24, pc,
-        (HMENU)(INT_PTR)Ctl::IcsModeWifi, g_app.inst, nullptr);
-    g_app.ics_eth = CreateWindowW(L"BUTTON", TR(L"Ethernet", L"以太网"),
+    g_app.ics_wifi = MakeBtn(pc, TR(L"Wi-Fi Hotspot", L"Wi-Fi 热点"),
+        WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_AUTORADIOBUTTON | WS_GROUP,
+        26, y, 140, 24, (int)Ctl::IcsModeWifi);
+    g_app.ics_eth = MakeBtn(pc, TR(L"Ethernet", L"以太网"),
         WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_AUTORADIOBUTTON,
-        174, y, 100, 24, pc, (HMENU)(INT_PTR)Ctl::IcsModeEth, g_app.inst,
-        nullptr);
+        174, y, 100, 24, (int)Ctl::IcsModeEth);
     g_app.ics_eth_combo = CreateWindowW(L"COMBOBOX", L"",
         WS_VISIBLE | WS_CHILD | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED |
             CBS_HASSTRINGS | WS_VSCROLL, 282, y, 274, 200, pc,
@@ -699,44 +641,23 @@ void BuildUi(HWND hwnd) {
     // hotspot credentials line: prefilled with the CURRENT system hotspot
     // config on open; refreshed again after Start Sharing.
     MakeLabel(pc, TR(L"SSID", L"热点名称"), 26, y + 4, 56, 20);
-    g_app.ics_ssid = CreateWindowW(L"EDIT", L"",
-        WS_VISIBLE | WS_CHILD | ES_AUTOHSCROLL | ES_READONLY,
-        76, y, 150, 24, pc, nullptr, g_app.inst, nullptr);
+    g_app.ics_ssid = MakeEdit(pc, L"", 76, y, 150, 24, 0,
+                              ES_AUTOHSCROLL | ES_READONLY);
     MakeLabel(pc, TR(L"passWord", L"热点密码"), 236, y + 4, 70, 20);
-    g_app.ics_pass = CreateWindowW(L"EDIT", L"",
-        WS_VISIBLE | WS_CHILD | ES_AUTOHSCROLL | ES_READONLY,
-        296, y, 150, 24, pc, nullptr, g_app.inst, nullptr);
+    g_app.ics_pass = MakeEdit(pc, L"", 296, y, 150, 24, 0,
+                              ES_AUTOHSCROLL | ES_READONLY);
 
     // beta1.0.91: ASYNC hotspot SSID/pass prefill — the sync version froze
     // WM_CREATE for up to 15s (UI looked dead, fields empty on quick looks).
     std::thread([] {
         std::wstring rep = RunPowerShell(
-            L"$ErrorActionPreference='SilentlyContinue'\n"
-            L"$p=[Windows.Networking.Connectivity.NetworkInformation,"
-            L"Windows.Networking.Connectivity,ContentType=WindowsRuntime]"
-            L"::GetInternetConnectionProfile()\n"
-            L"if($p){$m=[Windows.Networking.NetworkOperators."
-            L"NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,"
-            L"ContentType=WindowsRuntime]::CreateFromConnectionProfile($p)\n"
+            L"$ErrorActionPreference='SilentlyContinue'\n" +
+            std::wstring(kPsManager) +
             L"$c=$m.GetCurrentAccessPointConfiguration()\n"
             L"Write-Output ('SSID:'+$c.Ssid)\n"
             L"Write-Output ('PASS:'+$c.Passphrase)}\n");
-        auto pick = [](const std::wstring& rep, const wchar_t* tag) {
-            std::wstring v;
-            size_t p1 = rep.find(tag);
-            if (p1 != std::wstring::npos) {
-                size_t e = rep.find(L'\n', p1);
-                v = rep.substr(p1 + wcslen(tag),
-                               e == std::wstring::npos
-                                   ? std::wstring::npos
-                                   : e - p1 - wcslen(tag));
-                while (!v.empty() && (v.back() == L'\r' || v.back() == L' '))
-                    v.pop_back();
-            }
-            return v;
-        };
-        std::wstring ssid0 = pick(rep, L"SSID:");
-        std::wstring pass0 = pick(rep, L"PASS:");
+        std::wstring ssid0 = TagValue(rep, L"SSID:");
+        std::wstring pass0 = TagValue(rep, L"PASS:");
         if (g_app.ics_ssid && !ssid0.empty())
             UiText(g_app.ics_ssid, ssid0.c_str());
         if (g_app.ics_pass && !pass0.empty())
@@ -747,17 +668,12 @@ void BuildUi(HWND hwnd) {
     g_app.ics_info = MakeLabel(pc, TR(L"Sharing off", L"未开启共享"), 26, y,
                                400, 20);
     y += 26;
-    g_app.ics_start = CreateWindowW(L"BUTTON",
-        TR(L"Start Sharing", L"开始共享"),
+    g_app.ics_start = MakeBtn(pc, TR(L"Start Sharing", L"开始共享"),
         WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
-        26, y, 270, 30, pc, (HMENU)(INT_PTR)Ctl::IcsStartBtn,
-        g_app.inst, nullptr);
-    MarkAccent(g_app.ics_start);
-    g_app.ics_stop = CreateWindowW(L"BUTTON",
-        TR(L"Stop Sharing", L"停止共享"),
+        26, y, 270, 30, (int)Ctl::IcsStartBtn, true);
+    g_app.ics_stop = MakeBtn(pc, TR(L"Stop Sharing", L"停止共享"),
         WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_OWNERDRAW | WS_DISABLED,
-        306, y, 270, 30, pc, (HMENU)(INT_PTR)Ctl::IcsStopBtn, g_app.inst,
-        nullptr);
+        306, y, 270, 30, (int)Ctl::IcsStopBtn);
     y += 40;
 
     g_app.conn_status = MakeLabel(pc, TR(L"Status: not connected", L"状态：未连接"),
@@ -799,49 +715,36 @@ void BuildUi(HWND hwnd) {
     }
     ty += 28;
     MakeLabel(ps, TR(L"Peer IP", L"对方IP"), 16, ty + 4, 70, 20);
-    g_app.ft_pair_ip = CreateWindowW(L"EDIT", L"192.168.49.1",
-        WS_VISIBLE | WS_CHILD | ES_AUTOHSCROLL, 96, ty, 160, 24, ps,
-        (HMENU)(INT_PTR)Ctl::FtPairIp, g_app.inst, nullptr);
-    g_app.ft_pair_btn = CreateWindowW(L"BUTTON", TR(L"Pair", L"配对"),
+    g_app.ft_pair_ip = MakeEdit(ps, L"192.168.49.1", 96, ty, 160, 24,
+                                (int)Ctl::FtPairIp);
+    g_app.ft_pair_btn = MakeBtn(ps, TR(L"Pair", L"配对"),
         WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
-        270, ty - 1, 80, 26, ps, (HMENU)(INT_PTR)Ctl::FtPairBtn,
-        g_app.inst, nullptr);
+        270, ty - 1, 80, 26, (int)Ctl::FtPairBtn);
     MakeLabel(ps, TR(L"(both ends tap Pair)", L"（两端都要配对）"),
               360, ty + 4, 220, 20);
     ty += 32;
     // save-to row
     g_app.ft_dir_label = MakeLabel(ps, TR(L"Save to: not set", L"保存到：未设置"),
                                    16, ty, 420, 20);
-    g_app.ft_dir_btn = CreateWindowW(L"BUTTON", TR(L"Folder...", L"目录…"),
+    g_app.ft_dir_btn = MakeBtn(ps, TR(L"Folder...", L"目录…"),
         WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
-        450, ty - 3, 100, 26, ps, (HMENU)(INT_PTR)Ctl::FtDirBtn,
-        g_app.inst, nullptr);
+        450, ty - 3, 100, 26, (int)Ctl::FtDirBtn);
     ty += 32;
-    g_app.ft_file = CreateWindowW(L"EDIT", L"",
-        WS_VISIBLE | WS_CHILD | ES_AUTOHSCROLL, 96, ty, 330, 24, ps, nullptr,
-        g_app.inst, nullptr);
+    g_app.ft_file = MakeEdit(ps, L"", 96, ty, 330, 24);
     MakeLabel(ps, TR(L"File", L"文件"), 16, ty + 4, 60, 20);
-    g_app.ft_browse = CreateWindowW(L"BUTTON", TR(L"Browse", L"选择文件"),
+    g_app.ft_browse = MakeBtn(ps, TR(L"Browse", L"选择文件"),
         WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
-        434, ty - 1, 116, 26, ps, (HMENU)(INT_PTR)Ctl::FtBrowse,
-        g_app.inst, nullptr);
+        434, ty - 1, 116, 26, (int)Ctl::FtBrowse);
     ty += 34;
-    g_app.ft_send = CreateWindowW(L"BUTTON",
-        TR(L"Send a file to the peer", L"发送文件到对方"),
+    g_app.ft_send = MakeBtn(ps, TR(L"Send a file to the peer", L"发送文件到对方"),
         WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
-        16, ty, 200, 32, ps, (HMENU)(INT_PTR)Ctl::FtSend,
-        g_app.inst, nullptr);
-    MarkAccent(g_app.ft_send);
-    g_app.ft_recv_btn = CreateWindowW(L"BUTTON",
-        TR(L"Receive from the peer", L"从对方接收文件"),
+        16, ty, 200, 32, (int)Ctl::FtSend, true);
+    g_app.ft_recv_btn = MakeBtn(ps, TR(L"Receive from the peer", L"从对方接收文件"),
         WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
-        224, ty, 200, 32, ps, (HMENU)(INT_PTR)Ctl::FtRecvBtn,
-        g_app.inst, nullptr);
-    MarkAccent(g_app.ft_recv_btn);
-    g_app.ft_cancel_btn = CreateWindowW(L"BUTTON", TR(L"Cancel", L"取消"),
+        224, ty, 200, 32, (int)Ctl::FtRecvBtn, true);
+    g_app.ft_cancel_btn = MakeBtn(ps, TR(L"Cancel", L"取消"),
         WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
-        432, ty, 120, 32, ps, (HMENU)(INT_PTR)Ctl::FtCancelBtn,
-        g_app.inst, nullptr);
+        432, ty, 120, 32, (int)Ctl::FtCancelBtn);
     ty += 40;
     g_app.ft_progress = MakeLabel(ps, TR(L"Idle", L"空闲"), 16, ty, 540, 20);
     ty += 26;
@@ -858,17 +761,9 @@ void SwitchPage(int which) {  // 0=conn 1=share
 
 // ---- ICS share start/stop (02 panel; C++ orchestrates, WinRT tethering
 // script + C++ ics module execute) ----
+
 std::wstring RunPowerShell(const std::wstring& script, DWORD timeoutMs) {
-    // beta1.0.91: inline "-Command <long script>" gets mangled by the PS
-    // parser ($ vars, type literals) - the SSID prefill came back EMPTY for
-    // exactly this reason (live-verified). Write the script to a temp file
-    // and run it with -File: robust for any content.
-    // beta1.0.95: (1) UNIQUE temp name per call — the startup SSID prefill
-    // thread and an ICS start used to clobber/delete the SAME lh_run.ps1
     // under each other (real "script error" source). (2) Timeout is a
-    // parameter: the hotspot start script legitimately needs ~30s
-    // (StartTetheringAsync wait + adapter retry loop); the old hard 15s
-    // TerminateProcess killed it mid-run — the hotspot DID turn on but the
     // GUID never printed, so the UI reported a failure. Display bug root.
     wchar_t tmp[MAX_PATH]{};
     GetTempPathW(MAX_PATH, tmp);
@@ -878,50 +773,18 @@ std::wstring RunPowerShell(const std::wstring& script, DWORD timeoutMs) {
     FILE* f = _wfopen(file.c_str(), L"wb");
     if (!f) return L"";
     fwrite("\xEF\xBB\xBF", 1, 3, f);  // UTF-8 BOM
-    std::string body;
-    {
-        int n = WideCharToMultiByte(CP_UTF8, 0, script.c_str(),
-                                    (int)script.size(), nullptr, 0,
-                                    nullptr, nullptr);
-        body.resize(n);
-        WideCharToMultiByte(CP_UTF8, 0, script.c_str(), (int)script.size(),
-                            &body[0], n, nullptr, nullptr);
-    }
+    std::string body = linkhelm::ToUtf8(script);
     fwrite(body.c_str(), 1, body.size(), f);
     fclose(f);
 
-    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
-    HANDLE r = nullptr, w = nullptr;
-    if (!CreatePipe(&r, &w, &sa, 0)) return L"";
-    SetHandleInformation(r, HANDLE_FLAG_INHERIT, 0);
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    si.hStdOutput = w;
-    si.hStdError = w;
-    PROCESS_INFORMATION pi{};
-    std::wstring cmd = L"powershell.exe -NoProfile -NonInteractive "
-                       L"-ExecutionPolicy Bypass -File \"" + file + L"\"";
-    std::vector<wchar_t> buf(cmd.begin(), cmd.end());
-    buf.push_back(L'\0');
-    if (!CreateProcessW(nullptr, buf.data(), nullptr, nullptr, TRUE,
-                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-        CloseHandle(r);
-        CloseHandle(w);
-        return L"";
-    }
-    CloseHandle(w);
     std::string out;
-    char rb[4096];
-    DWORD n = 0;
-    while (ReadFile(r, rb, sizeof(rb), &n, nullptr) && n) out.append(rb, n);
-    CloseHandle(r);
-    if (WaitForSingleObject(pi.hProcess, timeoutMs) == WAIT_TIMEOUT)
-        TerminateProcess(pi.hProcess, 1);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
+    bool ok = linkhelm::RunChild(
+        L"powershell.exe -NoProfile -NonInteractive "
+        L"-ExecutionPolicy Bypass -File \"" + file + L"\"",
+        true, timeoutMs, &out);
+    // The temp script must die even when the spawn itself failed.
     DeleteFileW(file.c_str());
+    if (!ok) return L"";
     int wn = MultiByteToWideChar(CP_ACP, 0, out.c_str(), -1, nullptr, 0);
     std::wstring ws((size_t)(wn ? wn - 1 : 0), L'\0');
     if (wn) MultiByteToWideChar(CP_ACP, 0, out.c_str(), -1, &ws[0], wn);
@@ -935,32 +798,12 @@ std::string RunIcsModule(const std::wstring& args, std::wstring* error) {
     auto slash = d.rfind(L'\\');
     if (slash != std::wstring::npos) d = d.substr(0, slash);
     std::wstring exe = d + L"\\engine\\linkhelm_ics.exe";
-    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
-    HANDLE r = nullptr, w = nullptr;
-    if (!CreatePipe(&r, &w, &sa, 0)) { if (error) *error = L"pipe"; return ""; }
-    SetHandleInformation(r, HANDLE_FLAG_INHERIT, 0);
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    si.hStdOutput = w;
-    PROCESS_INFORMATION pi{};
-    std::wstring cmd = L"\"" + exe + L"\" " + args;
-    if (!CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, TRUE,
-                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-        CloseHandle(r); CloseHandle(w);
+    std::string out;
+    if (!linkhelm::RunChild(L"\"" + exe + L"\" " + args, false, 15000,
+                            &out)) {
         if (error) *error = L"C++ ICS 模块未能启动";
         return "";
     }
-    CloseHandle(w);
-    std::string out;
-    char buf[8192];
-    DWORD n = 0;
-    while (ReadFile(r, buf, sizeof(buf), &n, nullptr) && n) out.append(buf, n);
-    CloseHandle(r);
-    if (WaitForSingleObject(pi.hProcess, 15000) == WAIT_TIMEOUT)
-        TerminateProcess(pi.hProcess, 1);
-    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     return out;
 }
 
@@ -972,13 +815,6 @@ void WorkerIcsStart() {
     std::wstring ssid, pass;
 
     if (wifi) {
-        // beta1.0.95: EXACT beta1.0.3 START_HOTSPOT script (the version that
-        // worked in the field): Find-TetheringAdapter with cloned-NIC
-        // fallback (Win11 Wi-Fi 7), 192.168.137.1 identification, retry
-        // loop, rollback on failure. Run via the file-based runner.
-        // beta1.0.95: 45s budget — the script itself can legitimately take
-        // ~30s (15s StartTetheringAsync wait + 10s adapter retry); the old
-        // 15s default killed it mid-flight.
         std::wstring rep = RunPowerShell(
             L"$ErrorActionPreference='Stop';\n"
             L"function Find-TetheringAdapter {\n"
@@ -1023,24 +859,10 @@ void WorkerIcsStart() {
             45000);
         size_t pe = rep.find(L"ERR");
         if (pe != std::wstring::npos) {
-            // beta1.0.95 DISPLAY FIX: the script may have TIMED OUT after the
-            // hotspot actually turned on (the old 15s cap) or skipped sharing
             // on a cloned NIC — do NOT trust the error text for the UI state.
-            // Ask the system for the REAL tethering state and reflect THAT.
-            std::wstring probe = RunPowerShell(
-                L"$p=[Windows.Networking.Connectivity.NetworkInformation,"
-                L"Windows.Networking.Connectivity,ContentType=WindowsRuntime]"
-                L"::GetInternetConnectionProfile();\n"
-                L"if($p){$m=[Windows.Networking.NetworkOperators."
-                L"NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,"
-                L"ContentType=WindowsRuntime]::CreateFromConnectionProfile($p);\n"
-                L"Write-Output ('STATE:'+$m.TetheringOperationalState.ToString())}\n");
+            std::wstring probe = RunPowerShell(PsStateProbe(false));
             bool hotspotOn = probe.find(L"STATE:On") != std::wstring::npos;
             if (hotspotOn) {
-                // beta1.0.95: the hotspot IS on — "ERR ..." in the log next to
-                // a green "sharing on" looked like a failure (field report).
-                // Downgrade to an informational line; the raw error text stays
-                // out of the log on this path.
                 Log(L"[ics] hotspot ON — sharing layer skipped (cloned NIC), "
                     L"system NAT carries it");
                 UiText(g_app.ics_info, TR(L"Sharing on (system NAT, cloned NIC)",
@@ -1054,31 +876,9 @@ void WorkerIcsStart() {
             }
             g_app.ics_busy.store(false); return;
         }
-        size_t p1 = rep.find(L"GUID:");
-        if (p1 != std::wstring::npos) {
-            size_t e = rep.find(L'\n', p1);
-            outGuid = rep.substr(p1 + 5, e == std::wstring::npos
-                                            ? std::wstring::npos : e - p1 - 5);
-            while (!outGuid.empty() && (outGuid.back() == L'\r' ||
-                                        outGuid.back() == L' '))
-                outGuid.pop_back();
-        }
-        size_t p2 = rep.find(L"SSID:");
-        if (p2 != std::wstring::npos) {
-            size_t e = rep.find(L'\n', p2);
-            ssid = rep.substr(p2 + 5, e == std::wstring::npos
-                                          ? std::wstring::npos : e - p2 - 5);
-            while (!ssid.empty() && (ssid.back() == L'\r' || ssid.back() == L' '))
-                ssid.pop_back();
-        }
-        size_t p3 = rep.find(L"PASS:");
-        if (p3 != std::wstring::npos) {
-            size_t e = rep.find(L'\n', p3);
-            pass = rep.substr(p3 + 5, e == std::wstring::npos
-                                           ? std::wstring::npos : e - p3 - 5);
-            while (!pass.empty() && (pass.back() == L'\r' || pass.back() == L' '))
-                pass.pop_back();
-        }
+        outGuid = TagValue(rep, L"GUID:");
+        ssid = TagValue(rep, L"SSID:");
+        pass = TagValue(rep, L"PASS:");
         if (outGuid.empty()) {
             Log(L"[ics] hotspot start failed: " + rep.substr(0, 200));
             g_app.ics_busy.store(false); return;
@@ -1114,14 +914,7 @@ void WorkerIcsStart() {
         Log(L"[ics] sharing enable failed: " + out.substr(0, 300));
         // beta1.0.95: the hotspot itself is on (script got this far) — probe
         // and reflect reality instead of leaving a stale "off" display.
-        std::wstring probe2 = RunPowerShell(
-            L"$p=[Windows.Networking.Connectivity.NetworkInformation,"
-            L"Windows.Networking.Connectivity,ContentType=WindowsRuntime]"
-            L"::GetInternetConnectionProfile();\n"
-            L"if($p){$m=[Windows.Networking.NetworkOperators."
-            L"NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,"
-            L"ContentType=WindowsRuntime]::CreateFromConnectionProfile($p);\n"
-            L"Write-Output ('STATE:'+$m.TetheringOperationalState.ToString())}\n");
+        std::wstring probe2 = RunPowerShell(PsStateProbe(false));
         if (probe2.find(L"STATE:On") != std::wstring::npos) {
             UiText(g_app.ics_info, TR(L"Sharing on (system NAT, cloned NIC)",
                    L"共享已开启（系统NAT，克隆网卡）"));
@@ -1154,29 +947,14 @@ void WorkerIcsStop() {
         RunIcsModule(L"DISABLE " + g_app.ics_state, nullptr);
         g_app.ics_state.clear();
     }
-    RunPowerShell(
-        L"$p=[Windows.Networking.Connectivity.NetworkInformation,"
-        L"Windows.Networking.Connectivity,ContentType=WindowsRuntime]"
-        L"::GetInternetConnectionProfile();"
-        L"if($p){$m=[Windows.Networking.NetworkOperators."
-        L"NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,"
-        L"ContentType=WindowsRuntime]::CreateFromConnectionProfile($p);"
+    RunPowerShell(std::wstring(kPsManager) +
         L"if($m.TetheringOperationalState.ToString() -eq 'On')"
         L"{$m.StopTetheringAsync()|Out-Null}}",
         45000);
     // beta1.0.95: StopTetheringAsync is async — give it a moment, then
     // verify; only show "off" when the system REALLY turned it off.
     {
-        std::wstring probe3 = RunPowerShell(
-            L"Start-Sleep -Seconds 2;"
-            L"$p=[Windows.Networking.Connectivity.NetworkInformation,"
-            L"Windows.Networking.Connectivity,ContentType=WindowsRuntime]"
-            L"::GetInternetConnectionProfile();"
-            L"if($p){$m=[Windows.Networking.NetworkOperators."
-            L"NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,"
-            L"ContentType=WindowsRuntime]::CreateFromConnectionProfile($p);"
-            L"Write-Output ('STATE:'+$m.TetheringOperationalState.ToString())}",
-            20000);
+        std::wstring probe3 = RunPowerShell(PsStateProbe(true), 20000);
         if (probe3.find(L"STATE:On") != std::wstring::npos) {
             Log(L"[ics] stop: hotspot still on (async) — will settle shortly");
             UiText(g_app.ics_info, TR(L"Stopping… (tap Stop again if it stays on)",
@@ -1220,10 +998,7 @@ void RefreshEthList() {
         SendMessageW(g_app.ics_eth_combo, CB_SETCURSEL, 0, 0);
 }
 
-// ---- connect/disconnect workers (LinkHelm-exp engine) ----
-// beta0.2.3: the engine replaces TunnelManager (lwIP + wintun are GONE).
 // The 1.1.x reconnect governor below is kept verbatim from 1.1.3 — only
-// the connect/stop primitives underneath were swapped to the engine.
 
 // beta1.1.2: every access to g_app.exp goes through this lock. A retry loop
 // and a user Disconnect used to race over the same unique_ptr -> crash.
@@ -1277,9 +1052,6 @@ static bool TryConnectOnce(const linkhelm::ExpConfig& cfg,
     g_app.exp = std::make_unique<linkhelm::ExpEngine>(
         [](const std::wstring& m) { Log(m); },
         [](const std::wstring& m) {
-            // v0.5.0: phone-liveness watchdog detected the phone is gone.
-            // Engine already tore itself down; reset the UI to "not connected"
-            // WITHOUT auto-reconnect (user reconnects manually when phone back).
             if (m == L"PHONE_LOST_AUTO_DISCONNECT") {
                 if (g_app.hwnd && IsWindow(g_app.hwnd))
                     PostMessageW(g_app.hwnd, WM_APP + 16, 0, 0);
@@ -1297,11 +1069,6 @@ static bool TryConnectOnce(const linkhelm::ExpConfig& cfg,
     return g_app.exp->Start(cfg, err);
 }
 
-// beta1.1.2: auto-reconnect governor. A failed connect (or a link loss)
-// is retried at most 10 consecutive times; the 10th failure performs a
-// full disconnect, resets the UI and stops retrying. Success clears the
-// counter. User Disconnect / app quit sets abort_reconnect and wins.
-// (beta0.2.3: drives the WinDivert+SOCKS5 engine instead of the tunnel.)
 static void ConnectWithRetry(linkhelm::ExpConfig cfg) {
     if (g_app.reconnect_busy.exchange(true)) return;
     g_app.abort_reconnect.store(false);
@@ -1311,6 +1078,9 @@ static void ConnectWithRetry(linkhelm::ExpConfig cfg) {
         UiEnable(g_app.disc_btn, FALSE);
         UiText(g_app.conn_status,
                TR(L"Status: not connected", L"状态：未连接"));
+        // The button handler already set conn_busy; every exit path of this
+        // worker must settle it or Connect stays permanently "busy".
+        g_app.conn_busy.store(false);
         g_app.reconnect_busy.store(false);
         return;
     }
@@ -1347,6 +1117,7 @@ static void ConnectWithRetry(linkhelm::ExpConfig cfg) {
             UiText(g_app.conn_status,
                    TR(L"Status: not connected (auto-disconnect after 10 failures)",
                       L"状态：未连接（连续失败 10 次，已自动断开）"));
+            g_app.conn_busy.store(false);   // same exit-path rule as above
             break;
         }
         Log(L"[reconnect] attempt " + std::to_wstring(streak) +
@@ -1363,10 +1134,7 @@ static void ConnectWithRetry(linkhelm::ExpConfig cfg) {
 }
 
 // beta1.1.2: quitting must not run Stop() on the GUI thread (that was the
-// "laggy / slow exit": 5s monitor join + 5 child processes + accel.Stop).
-// Hide the window and drop the tray icon FIRST, then clean up on a worker and
 // only post WM_APP+15 (=> DestroyWindow => PostQuitMessage) when done, so
-// no stale route / adapter is left behind.
 static void RequestQuit() {
     if (g_app.quitting.exchange(true)) return;
     g_app.abort_reconnect.store(true);
@@ -1405,32 +1173,9 @@ void WorkerSendFile() {
     }
     // beta1.0.87 (restored beta1.0.95 — do NOT remove): transfers ride the
     // DIRECT hotspot link, never the TUN. Add a host route to the peer via
-    // the current default gateway; harmless if it already exists.
     {
         std::string rout;
-        SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
-        HANDLE rp = nullptr, wp2 = nullptr;
-        if (CreatePipe(&rp, &wp2, &sa, 0)) {
-            SetHandleInformation(rp, HANDLE_FLAG_INHERIT, 0);
-            STARTUPINFOW si{};
-            si.cb = sizeof(si);
-            si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-            si.wShowWindow = SW_HIDE;
-            si.hStdOutput = wp2;
-            si.hStdError = wp2;
-            PROCESS_INFORMATION pi{};
-            std::wstring cmdr = L"route print -4";
-            if (CreateProcessW(nullptr, &cmdr[0], nullptr, nullptr, TRUE,
-                               CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-                CloseHandle(wp2);
-                char b2[4096];
-                DWORD n2 = 0;
-                while (ReadFile(rp, b2, sizeof(b2), &n2, nullptr) && n2)
-                    rout.append(b2, n2);
-                CloseHandle(rp);
-                WaitForSingleObject(pi.hProcess, 5000);
-                CloseHandle(pi.hThread);
-                CloseHandle(pi.hProcess);
+        if (linkhelm::RunChild(L"route print -4", true, 5000, &rout)) {
                 // beta1.0.88: spacing-independent scan — line STARTS with
                 // "0.0.0.0" and 2nd token is "0.0.0.0"; 3rd token = gateway.
                 size_t ls = 0;
@@ -1481,10 +1226,6 @@ void WorkerSendFile() {
                 } else {
                     Log(L"[ft] default gateway not found; sending as-is");
                 }
-            } else {
-                CloseHandle(rp);
-                CloseHandle(wp2);
-            }
         }
     }
     linkhelm::FileTransfer ft([](const std::wstring& m) { Log(L"[ft] " + m); });
@@ -1611,10 +1352,6 @@ LRESULT CALLBACK SettingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         case WM_COMMAND: {
-            // beta1.0.95 CRITICAL: BN_CLICKED has HIWORD==0 too, and lParam
-            // is non-null for BOTH — buttons were being eaten by the toggle
-            // branch (Close/radios dead for 5 builds). Distinguish by class:
-            // toggle rows are STATICs, real buttons are BUTTONs.
             HWND srcH = (HWND)l;
             wchar_t srcCls[16]{};
             if (srcH) GetClassNameW(srcH, srcCls, 15);
@@ -1656,8 +1393,6 @@ LRESULT CALLBACK SettingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                     }
                 } else if (id == (int)Ctl::TglAutoconnect) {
                     bool nowOn = !on;
-                    // beta1.1.2: "off" is an explicit value now. The old code
-                    // DELETED the file, but AutoReconnectEnabled() treats a
                     // missing file as ON -> the switch could never turn off.
                     FILE* fc = _wfopen(AutoConnectFilePath().c_str(), L"w");
                     if (fc) {
@@ -1681,13 +1416,6 @@ LRESULT CALLBACK SettingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                         fputws(id == 21 ? L"zh" : L"en", f);
                         fclose(f);
                     }
-                    // beta1.0.88: language switch restarts the app so every
-                    // surface (window + tray) flips immediately.
-                    // beta1.0.95: DELAYED relaunch — the direct restart made
-                    // the new (Chinese) window appear while the old (English)
-                    // one was still on screen fading out. The wrapper waits
-                    // 1s first: the old window fully exits, THEN the new one
-                    // comes up (user-requested pacing, not instantaneous).
                     MessageBoxW(h,
                         g_lang_zh ? L"语言已保存，程序将重启生效。"
                                   : L"Language saved. The app will restart.",
@@ -1710,43 +1438,9 @@ LRESULT CALLBACK SettingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                     PostQuitMessage(0);
                     return 0;
                 }
-                if (id == 22) {
-                    // live toggle: create/remove the logon task now
-                    bool on = SendMessageW((HWND)l, BM_GETCHECK, 0, 0) ==
-                              BST_CHECKED;
-                    wchar_t self[MAX_PATH]{};
-                    GetModuleFileNameW(nullptr, self, MAX_PATH);
-                    if (on) {
-                        std::wstring a = L"schtasks /Create /TN LinkHelmLogon "
-                                         L"/TR \"" + std::wstring(self) +
-                                         L"\" /SC ONLOGON /F";
-                        // fall back to RunOnce (no admin needed)
-                        // beta0.4.1 bugfix: doubled backslashes. The old
-                        // single '\S'/'\M' were unknown C++ escapes and GCC
-                        // dropped the backslash, corrupting the registry path.
-                        std::wstring reg = L"reg add HKCU\\Software\\Microsoft"
-                                           L"\\Windows\\CurrentVersion\\Run "
-                                           L"/v LinkHelm /t REG_SZ /d \"" +
-                                           std::wstring(self) + L"\" /f";
-                        RunPowerShell(reg);
-                    } else {
-                        RunPowerShell(L"reg delete HKCU\\Software\\Microsoft"
-                                      L"\\Windows\\CurrentVersion\\Run "
-                                      L"/v LinkHelm /f");
-                    }
-                    return 0;
-                }
-                if (id == 23) {
-                    bool on = SendMessageW((HWND)l, BM_GETCHECK, 0, 0) ==
-                              BST_CHECKED;
-                    std::wstring p2 = AutoConnectFilePath();
-                    FILE* f2 = _wfopen(p2.c_str(), L"w");
-                    if (f2) {
-                        fputws(on ? L"on" : L"off", f2);
-                        fclose(f2);
-                    }
-                    return 0;
-                }
+                // (IDs 22/23 handled nothing since the toggles moved to
+                // Ctl::TglAutostart/TglAutoconnect — branches removed in
+                // v0.5.9 after a full CreateWindow/WM_COMMAND re-scan.)
                 if (id == 9) { DestroyWindow(h); return 0; }
             }
             break;
@@ -1777,8 +1471,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     if (g_app.conn_busy.exchange(true)) return 0;
                     UiText(g_app.conn_status, TR(L"Status: connecting…", L"状态：连接中…"));
                     // beta1.1.3: Disconnect must stay live for the WHOLE
-                    // governed retry loop, otherwise a failed connecting
-                    // phase leaves the user with no way out until 10 fails.
                     UiEnable(g_app.disc_btn, TRUE);
                     {
                         // read the fields on the UI thread, then hand a copy
@@ -1788,9 +1480,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     }
                     return 0;
                 case (int)Ctl::DiscBtn:
-                    // beta1.0.95: Stop() joins the monitor + runs netsh/route
-                    // cleanup (10-20s). On the UI thread that froze the whole
-                    // window ("无响应"). Background it; buttons flip instantly.
                     g_app.abort_reconnect.store(true);
                     UiEnable(g_app.disc_btn, FALSE);
                     UiText(g_app.conn_status, TR(L"Status: disconnecting…", L"状态：断开中…"));
@@ -1857,112 +1546,43 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     return 0;
                 }
                 case (int)Ctl::UdpBtn: {
-                    // LinkHelm-exp: no TUN source IP — when the engine runs,
-                    // this probe is captured by WinDivert and relayed via the
-                    // phone's SOCKS5 UDP ASSOCIATE, so it doubles as an
-                    // end-to-end UDP data plane test.
+                    // One shared DNS control entry. The datagram is captured
+                    // by the engine and answered through the SOCKS5 TCP relay
+                    // when connected — this proves DNS forwarding, not raw UDP.
+                    static std::atomic<bool> udp_probe_running{false};
+                    if (udp_probe_running.exchange(true)) {
+                        Log(L"[dns] a check is already running, please wait");
+                        return 0;
+                    }
                     std::thread([] {
-                        // 1.1.1: probe the SAME resolver pool in the SAME
-                        // order as the Android host (UDP_SELF_TEST_DNS_POOL)
-                        // — 119 primary. The old probe hard-coded 223.5.5.5
-                        // only, which is the phone's SECOND resolver: a flaky
-                        // 223 made the whole UDP data plane look dead even
-                        // though 119 answered fine.
-                        // beta0.2.3: no TUN bind — when the engine runs the
-                        // probe is captured by WinDivert and relayed via the
-                        // phone's SOCKS5 UDP ASSOCIATE, so it doubles as an
-                        // end-to-end UDP data plane test.
-                        static const char* kPool[] = {"119.29.29.29",
-                                                      "223.5.5.5",
-                                                      "114.114.114.114"};
                         WSADATA w;
-                        WSAStartup(MAKEWORD(2, 2), &w);
-                        int answered = -1;
-                        for (int i = 0; i < 3 && answered < 0; ++i) {
-                            wchar_t wsrv[32]{};
-                            MultiByteToWideChar(CP_UTF8, 0, kPool[i], -1,
-                                                wsrv, 32);
-                            Log(L"[udp] sending DNS probe to " +
-                                std::wstring(wsrv) + L":53 (goes through the "
-                                L"WinDivert data plane when connected)...");
-                            SOCKET s = socket(AF_INET, SOCK_DGRAM, 0);
-                            sockaddr_in a{};
-                            a.sin_family = AF_INET;
-                            a.sin_port = htons(53);
-                            inet_pton(AF_INET, kPool[i], &a.sin_addr);
-                            // minimal UDP DNS A query for example.com
-                            unsigned char q[] = {
-                                0x12,0x34,1,0,0,1,0,0,0,0,0,0,
-                                7,'e','x','a','m','p','l','e',3,'c','o','m',
-                                0,0,1,0,1};
-                            sendto(s, (const char*)q, sizeof(q), 0,
-                                   (sockaddr*)&a, sizeof(a));
-                            char buf[512];
-                            fd_set r;
-                            FD_ZERO(&r);
-                            FD_SET(s, &r);
-                            timeval tv{2, 500000};  // 2.5s per candidate
-                            int n = -1;
-                            if (select(0, &r, nullptr, nullptr, &tv) > 0)
-                                n = recvfrom(s, buf, sizeof(buf), 0,
-                                             nullptr, nullptr);
-                            closesocket(s);
-                            if (n > 0) {
-                                answered = i;
-                                Log(L"[udp] UDP data plane OK — resolver " +
-                                    std::wstring(wsrv) + L" answered");
-                            } else {
-                                Log(L"[udp] " + std::wstring(wsrv) +
-                                    L" no reply, trying next candidate...");
-                            }
+                        if (WSAStartup(MAKEWORD(2, 2), &w) != 0) {
+                            Log(L"[dns] WSAStartup failed, check aborted");
+                            udp_probe_running.store(false);
+                            return;
                         }
-                        if (answered < 0)
-                            Log(L"[udp] no resolver answered (not connected "
-                                L"or UDP blocked)");
+                        struct WsaGuard { ~WsaGuard() {
+                            WSACleanup(); udp_probe_running.store(false);
+                        } } guard;
+                        std::vector<std::string> pool;
+                        for (int i = 0; i < linkhelm::dns::kProbePoolSize; ++i)
+                            pool.emplace_back(linkhelm::dns::kProbePool[i]);
+                        const uint16_t id = static_cast<uint16_t>(
+                            GetTickCount() ^ (GetCurrentProcessId() << 8));
+                        const auto o = linkhelm::dns::ProbeUdp(pool, id ? id : 1, 15000);
+                        if (o.ok) {
+                            Log(L"[dns] DNS forwarding OK - " + Utf16(o.server) +
+                                L" replied in " + std::to_wstring(o.latency_ms) +
+                                L"ms (via SOCKS5 TCP relay when connected; not a raw UDP test)");
+                        } else {
+                            Log(L"[dns] check failed: " + Utf16(o.reason) +
+                                (o.server.empty() ? L"" : L" via " + Utf16(o.server)) +
+                                L" (not connected or no DNS forwarding path)");
+                        }
                     }).detach();
                     return 0;
-                }
-                case (int)Ctl::IcsBtn: {
-                    if (HIWORD(wp) == BN_CLICKED) {
-                        bool on = SendMessageW(g_app.ics_btn, BM_GETCHECK, 0, 0) ==
-                                  BST_CHECKED;
-                        if (on) {
-                            Log(L"[ics] enabling sharing via the C++ ICS module...");
-                            std::thread([] {
-                                // pick the first connected physical ethernet
-                                // (the C++ module enumerates exactly those)
-                                wchar_t self[MAX_PATH]{};
-                                GetModuleFileNameW(nullptr, self, MAX_PATH);
-                                std::wstring d(self);
-                                auto slash = d.rfind(L'\\');
-                                if (slash != std::wstring::npos)
-                                    d = d.substr(0, slash);
-                                std::wstring ics = d + L"\\engine\\linkhelm_ics.exe";
-                                STARTUPINFOW si{}; si.cb = sizeof(si);
-                                si.dwFlags = STARTF_USESHOWWINDOW;
-                                si.wShowWindow = SW_HIDE;
-                                PROCESS_INFORMATION pi{};
-                                std::wstring cmd = L"\"" + ics +
-                                    L"\" ENABLE list-first-ethernet";
-                                if (CreateProcessW(nullptr, &cmd[0], nullptr,
-                                                   nullptr, FALSE,
-                                                   CREATE_NO_WINDOW, nullptr,
-                                                   nullptr, &si, &pi)) {
-                                    if (WaitForSingleObject(pi.hProcess, 15000) == WAIT_TIMEOUT)
-                                        TerminateProcess(pi.hProcess, 1);
-                                    CloseHandle(pi.hThread);
-                                    CloseHandle(pi.hProcess);
-                                    Log(L"[ics] sharing enable command executed");
-                                } else {
-                                    Log(L"[ics] C++ ICS module failed to start");
-                                }
-                            }).detach();
-                        } else {
-                            Log(L"[ics] sharing off (auto-cleaned on disconnect too)");
-                        }
-                    }
-                    return 0;
-                }
+                }                // (Ctl::IcsBtn has no window: live ICS uses IcsStartBtn /
+                // IcsStopBtn. The enum value is kept to avoid renumbering.)
                 case (int)Ctl::SettingsBtn: {
                     // beta1.0.86: py-style dark settings window (cards:
                     // Language / Start at login / Auto-reconnect / Transfer cap)
@@ -1971,8 +1591,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
                         300, 120, 480, 560, hwnd, nullptr, g_app.inst, nullptr);
                     if (!sw) return 0;
-                    // dark background via class brush; cards drawn as STATIC
-                    // children with our card brush.
                     // beta1.0.91: flat page — no cards painted, only the
                     // base background (user: keep just the base color)
                     (void)0;
@@ -2059,36 +1677,22 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     MessageBoxW(hwnd,
                         g_lang_zh
                             ? L"【产品说明】\n"
-                              L"LinkHelm-exp v0.5.0（实验版）。无虚拟网卡透明上网："
+                              L"LinkHelm-exp " LH_VERSION_W L"（实验版）。无虚拟网卡透明上网："
                               L"WinDivert 拦截本机流量，经 Wi-Fi Direct 直连手机上的 "
                               L"SOCKS5 出口（TCP CONNECT + UDP ASSOCIATE，RFC 1929 "
                               L"用户名/密码认证）。不含商店加速；连接、共享(ICS)、"
                               L"文件传输功能与主线一致。\n\n"
-                              L"【v0.5.0 更新】\n"
-                              L"· 修复游戏断网：上版(Beta0.4.8)默认让 LOL 本体走 B 路（WinDivert 原样"
-                              L"注入原生路由），而这台机器原生路由没有网，导致游戏掉线。本版默认改回 "
-                              L"A++（RelayMode=0）：所有程序——含 LOL 本体与 ACE / Guard / Vanguard / "
-                              L"EAC / BattlEye / TenProtect——一律走 WinDivert 本地反射→手机 SOCKS5，"
-                              L"所有进程同一条路径、无差别对待（反作弊指纹最低）。DNS 同样走此路。\n"
-                              L"· 回退合并握手、修复 app-closed 过多：上版合并 SOCKS5 握手在真机上"
-                              L"报 CONNECT_REPLY_MISSING，失败连接关闭时全被计入 app-closed，导致该计数"
-                              L"快速上涨；而真机实测合并握手仅省约 1ms。本版默认改回串行握手，连接更稳。"
-                              L"（如需可在 exp_policy.ini 设 FastHandshake=1 重新开启。）\n"
-                              L"· 手机掉线自动断连：新增手机存活看门狗，每 10s 探测一次『手机→公网 DNS』"
-                              L"完整链路（即使当前没有活跃连接也会探测）；连续 3 次失败（约 30s，"
-                              L"避免走路/信号抖动误判）即判定手机已离线（App 关闭/超出范围/无信号），"
-                              L"自动断开并把状态复位为『未连接』，不再自动重连——手机恢复后请手动点连接。"
-                              L"可用 exp_policy.ini 的 PhoneLiveness=0 关闭该看门狗。\n"
-                              L"· 说明：本机「真直连」与「中转」的公网出口是同一张手机卡，出口 IP 不变；"
-                              L"持续传输的 RTT 由手机蜂窝链路物理决定，软件无法消除。RelayMode=1/2 "
-                              L"保留为有原生网络机器的可选项。\n"
-                              L"· Steam++ / Steam 已从上版直连名单移除：其 127.0.0.1 本地代理段"
-                              L"由 Steam++ 自己处理，上游流量回到 WinDivert→手机 SOCKS5 链路。"
-                              L"请在 Steam++ 中点『启动加速』并保持连接。\n"
-                              L"· 应用级 DNS 恢复正常连接池：多条查询复用少量到手机的"
-                              L"长连接（含失效重拨与内存缓存），解决时快时慢与 DNS/TCP 大量超时。\n"
-                              L"· DNS 全在应用层拦截解析，不修改系统 DNS / 网卡设置，"
-                              L"退出无需还原、不会污染系统解析。\n\n"
+                              L"【" LH_VERSION_W L" 更新】\n"
+                              L"· DNS 统一调度：PC 与手机端各用一个共享入口完成 DNS "
+                              L"构包、应答匹配与探测，UI 与看门狗直接调用；应答校验"
+                              L"采用无符号事务 ID 与正确 opcode 掩码。\n"
+                              L"· 运行效率：共享子进程执行器（有界排水+退出码）、"
+                              L"统计字段表、UI 控件/字体复用，以及手机端拒绝路径"
+                              L"避免整表复制；一次探测复用单个 UDP 关联。\n"
+                              L"· 日志与统计口径：目标服务器失败与代理链路异常分开"
+                              L"计数，正常取消不计入失败；默认日志只输出周期汇总，"
+                              L"明细保留在详细日志。\n"
+                              L"历史版本说明见 CHANGELOG。\n\n"
                               L"【开源组件】\n"
                               L"· WinDivert — 数据包捕获/注入，LGPL-2.1/GPL-2.0 双许可，"
                               L"reqrypt.org/windivert（WinDivert.dll/.sys 随包分发，"
@@ -2105,52 +1709,25 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                               L"仅供个人学习与合法用途。使用者应遵守所在地法律法规，"
                               L"不得用于任何违法用途。软件按『现状』提供，不附带任何担保。"
                             : L"[Product]\n"
-                              L"LinkHelm-exp v0.5.0 (experimental). Transparent "
+                              L"LinkHelm-exp " LH_VERSION_W L" (experimental). Transparent "
                               L"networking WITHOUT a virtual adapter: WinDivert "
                               L"captures host traffic and forwards it to the "
                               L"SOCKS5 host on your phone over Wi-Fi Direct "
                               L"(TCP CONNECT + UDP ASSOCIATE, RFC 1929 auth). "
                               L"Store boost removed; connect, sharing (ICS) and "
                               L"file transfer unchanged.\n\n"
-                              L"[v0.5.0 updates]\n"
-                              L"\u00b7 Game-offline FIX: the previous build defaulted the LOL "
-                              L"client to route B (WinDivert verbatim reinjection onto the native "
-                              L"route), but this machine's native route has NO Internet, so the "
-                              L"game dropped offline. The default is now A++ (RelayMode=0): EVERY "
-                              L"process - LOL client and ACE / Guard / Vanguard / EAC / BattlEye / "
-                              L"TenProtect alike - uses the WinDivert local-reflection -> phone "
-                              L"SOCKS5 route. All processes take the identical path (lowest "
-                              L"anti-cheat fingerprint). DNS uses it too.\n"
-                              L"\u00b7 Pipelined handshake REVERTED (fixes 'app-closed too many'): "
-                              L"the previous build's coalesced SOCKS5 handshake produced "
-                              L"CONNECT_REPLY_MISSING on the real phone; each failed connect was "
-                              L"counted as an app-closed flow, inflating that counter. Real-phone "
-                              L"A/B measured only ~1ms gain, so the default is back to the serial "
-                              L"handshake. Opt back in with FastHandshake=1 in exp_policy.ini.\n"
-                              L"\u00b7 Phone-loss auto-disconnect: a new watchdog probes the full "
-                              L"phone -> public-DNS path every 10s (even with 0 active TCP flows). "
-                              L"After 3 consecutive failures (~30s, tolerating brief signal wobbles) "
-                              L"it declares the phone unreachable (app closed / out of range / no "
-                              L"signal), auto-disconnects and resets the UI to 'not connected' with "
-                              L"NO auto-reconnect - reconnect manually when the phone is back. "
-                              L"Set PhoneLiveness=0 in exp_policy.ini to disable the watchdog.\n"
-                              L"\u00b7 Note: on this host 'true direct' and 'relay' share the SAME "
-                              L"phone-cellular egress IP, so the source IP never changes; steady-state "
-                              L"RTT is set by the phone's cellular link and cannot be removed by "
-                              L"software. RelayMode=1/2 remain as opt-ins for machines with a real "
-                              L"native route.\n"
-                              L"\u00b7 Steam++ direct-bypass was REVERTED in the previous "
-                              L"build: its 127.0.0.1 loopback leg stays with Steam++ while "
-                              L"the upstream is captured by WinDivert and carried over the "
-                              L"phone SOCKS5 plane. Press START ACCELERATION in Steam++ and "
-                              L"keep connected.\n"
-                              L"\u00b7 Application-level DNS keeps a healthy connection "
-                              L"pool to the phone (reuse + redial + in-app cache) instead "
-                              L"of a fresh link per query - fixes the connection flood "
-                              L"that overwhelmed the phone and caused DNS/TCP timeouts.\n"
-                              L"\u00b7 DNS is resolved entirely at the application "
-                              L"layer - no system/adapter DNS is changed, nothing to "
-                              L"restore on exit, no resolver pollution.\n\n"
+                              L"[" LH_VERSION_W L" updates]\n"
+                              L"\u00b7 Unified DNS scheduling: one shared entry on each side"
+                              L"builds queries, matches replies and probes; the UI and the"
+                              L"watchdog call it directly. Unsigned transaction IDs and the"
+                              L"correct opcode mask are used for reply validation.\n"
+                              L"\u00b7 Runtime efficiency: a shared child-process runner with"
+                              L"bounded drain, table-driven stats, reused UI controls/fonts,"
+                              L"and no whole-map metrics copy on the phone reject path.\n"
+                              L"\u00b7 Clearer stats and logs: target-side failures are counted"
+                              L"separately from proxy-link errors, cancellations are not"
+                              L"failures, and default logs show periodic summaries only.\n"
+                              L"See CHANGELOG for history.\n\n"
                               L"[Open source]\n"
                               L"\u00b7 WinDivert - packet capture/injection, "
                               L"LGPL-2.1/GPL-2.0 dual license, reqrypt.org "
@@ -2316,11 +1893,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_app.exp->Stop();
                 g_app.exp.reset();
             }
+            ReleaseUiFonts();
             PostQuitMessage(0);
             return 0;
         case WM_DRAWITEM:
             if (DrawDarkCtl((DRAWITEMSTRUCT*)lp)) return TRUE;
-            break;
+            return DefWindowProcW(hwnd, msg, wp, lp);
         case WM_CTLCOLORSTATIC: {
             HDC hdc = (HDC)wp;
             SetTextColor(hdc, kText);
@@ -2331,14 +1909,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         default:
             return DefWindowProcW(hwnd, msg, wp, lp);
     }
+    return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 }  // namespace
 
-// beta1.1.2b: a fully self-owned notice. MessageBoxW lets Windows localise
-// the OK button to "确定" on a zh-CN system even when the app is in English
-// mode, so the popup looked Chinese. Here EVERY string (title, body, button)
-// follows lang.txt -- no system-localised UI is involved.
 static LRESULT CALLBACK NoticeProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
         case WM_COMMAND:
@@ -2430,13 +2005,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int cmd_show) {
             if (wcsstr(buf, L"zh")) g_lang_zh = true;
         }
     }
-    // beta1.1.2: single instance. Two copies would fight over the WinDivert
-    // capture handle AND the half-routes — a direct cause of "capture dead"
-    // and "route verify failed" in the field. Checked AFTER lang.txt is read
-    // so the notice follows the UI language.
     // beta0.2.3: DIFFERENT mutex name from the mainline desktop app — the
-    // user may legitimately run LinkHelm 1.1.3 (wintun line) and this exp
-    // build side by side; sharing one singleton made each block the other.
     const wchar_t* kSingleMutex = L"Local\\LinkHelmExpSingleton";
     bool isRestart = wcsstr(GetCommandLineW(), L"--lh-restart") != nullptr;
     HANDLE single = CreateMutexW(nullptr, TRUE, kSingleMutex);
@@ -2462,12 +2031,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int cmd_show) {
         if (single) CloseHandle(single);
         return 0;
     }
-    // LinkHelm-exp beta0.3.1: no TUN adapter / lwIP engine / pinned default
-    // route / child engine process to clean up at startup. The WinDivert
-    // filters die with the process (kernel closes the handle), and the
-    // engine removes its half-routes on Stop. A hard-killed session can
-    // leave 0.0.0.0/1 + 128.0.0.0/1 behind; they are re-created (idempotent)
-    // and removed on the next clean Stop.
 
     wchar_t exe[MAX_PATH]{};
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
@@ -2509,8 +2072,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int cmd_show) {
     RegisterClassW(&swc);
 
     HWND hwnd = CreateWindowExW(0, kClass,
-        TR(L"LinkHelm-exp v0.5.0 (WinDivert, no virtual adapter)",
-           L"LinkHelm-exp v0.5.0（WinDivert 无虚拟网卡实验版）"),
+        TR(L"LinkHelm-exp " LH_VERSION_W L" (WinDivert, no virtual adapter)",
+           L"LinkHelm-exp " LH_VERSION_W L"（WinDivert 无虚拟网卡实验版）"),
                                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU |
                                     WS_MINIMIZEBOX,
                                 CW_USEDEFAULT, CW_USEDEFAULT, kWidth, kHeight,
@@ -2528,8 +2091,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int cmd_show) {
     }
 
     // beta1.0.86 (user directive, kept): startup must NOT touch the PC's
-    // Wi-Fi profiles, network connection names, or NCSI state. NCSI probes
-    // ride the capture path naturally in exp (no registry rewrites).
 
     ShowWindow(hwnd, cmd_show);
     UpdateWindow(hwnd);
@@ -2556,8 +2117,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int cmd_show) {
                     break;
                 case linkhelm::TrayAction::QuitAndCleanup:
                     // beta1.1.2: never clean up on the GUI thread. RequestQuit
-                    // hides the window / removes the tray immediately, does
-                    // the teardown on a worker, then posts WM_APP+15 to exit.
                     RequestQuit();
                     break;
                 default: break;
