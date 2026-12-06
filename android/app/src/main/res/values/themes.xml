@@ -1,6 +1,9 @@
 <resources xmlns:tools="http://schemas.android.com/tools">
     <!-- Base application theme. -->
-    <style name="Theme.LinkHelm" parent="Theme.Material3.DayNight.NoActionBar">
+    <!-- v0.6.7 (review table 4 R5): platform NoActionBar theme lets us drop
+         appcompat + material from the runtime classpath; day/night is handled
+         by the values-night variant and Compose draws all UI. -->
+    <style name="Theme.LinkHelm" parent="android:Theme.Material.Light.NoActionBar">
         <!-- Optional: Ensure status bar colors match your Compose theme -->
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>

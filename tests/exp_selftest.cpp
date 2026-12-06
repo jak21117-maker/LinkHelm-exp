@@ -5,7 +5,7 @@
 // mock "phone" (RFC 1928/1929 SOCKS5 + DNS-over-TCP + UDP echo), and exercises
 // the PRODUCTION code (#include of exp_engine.cpp, link of exp_socks5.cpp).
 // There are deliberately only a handful of them. A large passing number here
-// proves nothing about the WinDivert driver layer — use tests/driver_probe.exe
+// proves nothing about the WinDivert driver layer — use LinkHelmProbe.exe driver
 // (elevated) for that.
 //
 // WinDivert64.sys is NOT loaded here. Filter semantics are still checked with
@@ -118,10 +118,30 @@ static void PhoneConn(SOCKET c) {
         if (!RecvAllT(c, &plen, 1)) { closesocket(c); return; }
         std::vector<uint8_t> pw(plen);
         if (plen && !RecvAllT(c, pw.data(), plen)) { closesocket(c); return; }
-        bool good = std::string(u.begin(), u.end()) == "u" &&
+        const std::string uname(u.begin(), u.end());
+        if (uname == "rst") {  // socket error (not EOF) during AUTH_REPLY
+            linger lg{}; lg.l_onoff = 1; lg.l_linger = 0;
+            setsockopt(c, SOL_SOCKET, SO_LINGER, (const char*)&lg, sizeof(lg));
+            closesocket(c); return;
+        }
+        bool good = uname == "u" &&
                     std::string(pw.begin(), pw.end()) == "p";
         uint8_t ar[2] = {0x01, (uint8_t)(good ? 0 : 1)};
-        if (!SendAllT(c, ar, 2) || !good) { closesocket(c); return; }
+        if (uname == "badver") ar[0] = 0x02;  // RFC1929 version violation
+        if (!SendAllT(c, ar, 2) || !good) {
+            // A pipelined Fast client has already sent its CONNECT bytes.
+            // Closing with those bytes unread emits RST, which can discard
+            // the auth reply in the socket buffer and turn a deterministic
+            // version-rejection test into a race. Drain first, then close.
+            if (uname == "badver") {
+                DWORD short_tmo = 50;
+                setsockopt(c, SOL_SOCKET, SO_RCVTIMEO,
+                           (const char*)&short_tmo, sizeof(short_tmo));
+                char drain[256];
+                while (recv(c, drain, sizeof(drain), 0) > 0) {}
+            }
+            closesocket(c); return;
+        }
     }
     uint8_t req[4];
     if (!RecvAllT(c, req, 4)) { closesocket(c); return; }
@@ -166,9 +186,15 @@ static void PhoneConn(SOCKET c) {
 
     // Deterministic REP replies for classification tests (v0.6.0).
     const uint16_t tport = ntohs(dport);
-    if (tport == 1 || tport == 3 || tport == 6) {
+    if (tport >= 1 && tport <= 10) {
         uint8_t rep[10] = {5, 5, 0, 1, 0, 0, 0, 0, 0, 0};
-        rep[1] = (uint8_t)(tport == 6 ? 0x06 : (tport == 3 ? 0x03 : 0x05));
+        // Port N maps to REP 0xNN; port 1 keeps the legacy refusal case and
+        // port 5 is the general/unknown reply. Port 9/10 are undefined REPs;
+        // port 10 (0x0A) catches decimal-vs-hex log formatting regressions.
+        uint8_t code = (uint8_t)tport;
+        if (tport == 1) code = 0x05;
+        if (tport == 5) code = 0x01;
+        rep[1] = code;
         SendAllT(c, rep, 10);
         closesocket(c);
         return;
@@ -459,7 +485,7 @@ int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     WSADATA wsa; WSAStartup(MAKEWORD(2, 2), &wsa);
 
-    // --phone-only: standalone mock SOCKS5 server for socks5_probe.exe.
+    // --phone-only: standalone mock SOCKS5 server for CI tests.
     if (argc > 1 && std::strcmp(argv[1], "--phone-only") == 0) {
         std::thread(MockPhone).detach();
         std::printf("mock phone listening on 127.0.0.1:%u (auth u:p)\n",
@@ -469,7 +495,7 @@ int main(int argc, char** argv) {
 
     std::printf("=== LinkHelm-exp v0.5.0 end-to-end self-test ===\n");
     std::printf("NOTE: driver-layer capture/reinject is NOT covered here. "
-                "Use tests/driver_probe.exe as Administrator on the target PC.\n\n");
+                "Use LinkHelmProbe.exe driver as Administrator on the target PC.\n\n");
 
     std::thread(MockPhone).detach();
     Sleep(300);
@@ -944,7 +970,13 @@ int main(int argc, char** argv) {
         const Case cases[] = {
             {6, ExpConnectFail::UpstreamTimeout, "UPSTREAM_TIMEOUT"},
             {3, ExpConnectFail::UpstreamUnreachable, "UPSTREAM_UNREACHABLE"},
+            {4, ExpConnectFail::UpstreamUnreachable, "UPSTREAM_UNREACHABLE"},
             {1, ExpConnectFail::UpstreamRefused, "UPSTREAM_REFUSED"},
+            {5, ExpConnectFail::ReplyUnknown, "REPLY_UNKNOWN"},
+            {2, ExpConnectFail::ReplyProtocol, "REPLY_PROTOCOL"},
+            {7, ExpConnectFail::ReplyProtocol, "REPLY_PROTOCOL"},
+            {8, ExpConnectFail::ReplyProtocol, "REPLY_PROTOCOL"},
+            {9, ExpConnectFail::ReplyInvalidRep, "PROTOCOL_INVALID_REP"},
         };
         for (const auto& c : cases) {
             std::string err;
@@ -959,6 +991,222 @@ int main(int argc, char** argv) {
                   "reason=" + std::to_string((int)got) + " err=" + err);
             if (s != INVALID_SOCKET) closesocket(s);
         }
+    }
+
+    // 15. v0.6.1: liveness stage classification (report section 7.2).
+    // LAN dial failure, auth failure and success must map to distinct stages;
+    // only Lan/Auth may count as phone-loss strikes downstream.
+    {
+        const ExpAuth auth{"u", "p"};
+
+        // (a) LAN failure: nothing listens on this port -> LivenessStage::Lan.
+        {
+            std::string err;
+            LivenessStage stage = LivenessStage::Ok;
+            bool ok = ExpSocks5Liveness("127.0.0.1", 1, auth, &err, &stage);
+            Check(!ok && stage == LivenessStage::Lan,
+                  "liveness stage -> LAN_DIAL_FAIL (closed port)",
+                  "stage=" + std::to_string((int)stage) + " err=" + err);
+        }
+        // (b) Auth failure: mock phone rejects the wrong password.
+        {
+            std::string err;
+            LivenessStage stage = LivenessStage::Ok;
+            ExpAuth bad; bad.user = "u"; bad.pass = "WRONG";
+            bool ok = ExpSocks5Liveness("127.0.0.1", kPhonePort, bad, &err,
+                                        &stage);
+            Check(!ok && stage == LivenessStage::Auth,
+                  "liveness stage -> AUTH_FAIL (rejected password)",
+                  "stage=" + std::to_string((int)stage) + " err=" + err);
+        }
+        // (c) Success: mock phone answers the resolver CONNECT with REP=0
+        //     (DNS-over-TCP branch), so the full probe must pass with Ok.
+        {
+            std::string err;
+            LivenessStage stage = LivenessStage::Lan;
+            bool ok = ExpSocks5Liveness("127.0.0.1", kPhonePort, auth, &err,
+                                        &stage);
+            Check(ok && stage == LivenessStage::Ok,
+                  "liveness stage -> OK (mock resolver CONNECT accepted)",
+                  "stage=" + std::to_string((int)stage) + " err=" + err);
+        }
+    }
+
+    // 16. v0.6.3: the failure reason must not depend on the error text.
+    // A caller that only wants the enum (err=nullptr) still gets the exact
+    // classification; the reverse combination must not degrade the text.
+    {
+        const ExpAuth auth{"u", "p"};
+        ExpConnectFail got = ExpConnectFail::None;
+        SOCKET s = ExpSocks5TcpConnect("127.0.0.1", kPhonePort, auth,
+                                       inet_addr("203.0.113.7"), htons(6),
+                                       nullptr, nullptr, nullptr, &got);
+        Check(s == INVALID_SOCKET && got == ExpConnectFail::UpstreamTimeout,
+              "REP classification with err=nullptr",
+              "reason=" + std::to_string((int)got));
+        if (s != INVALID_SOCKET) closesocket(s);
+
+        std::string text;
+        ExpConnectFail got2 = ExpConnectFail::None;
+        s = ExpSocks5TcpConnect("127.0.0.1", kPhonePort, auth,
+                                inet_addr("203.0.113.7"), htons(7),
+                                &text, nullptr, nullptr, &got2);
+        Check(s == INVALID_SOCKET &&
+                  got2 == ExpConnectFail::ReplyProtocol &&
+                  text.find("REPLY_PROTOCOL") != std::string::npos,
+              "REP text+reason stay in sync",
+              "reason=" + std::to_string((int)got2) + " text=" + text);
+        if (s != INVALID_SOCKET) closesocket(s);
+    }
+
+    // 17. v0.6.3: a refusal is read header-only; the text must say so
+    // instead of implying the full BND frame was parsed.
+    {
+        const ExpAuth auth{"u", "p"};
+        std::string err;
+        ExpConnectFail got = ExpConnectFail::None;
+        SOCKET s = ExpSocks5TcpConnect("127.0.0.1", kPhonePort, auth,
+                                       inet_addr("203.0.113.7"), htons(1),
+                                       &err, nullptr, nullptr, &got);
+        Check(s == INVALID_SOCKET &&
+                  got == ExpConnectFail::UpstreamRefused &&
+                  err.find("header-only") != std::string::npos,
+              "header-only refusal is labelled as such",
+              "reason=" + std::to_string((int)got) + " err=" + err);
+        if (s != INVALID_SOCKET) closesocket(s);
+    }
+
+    // 18. v0.6.3: a completed dial enters exactly ONE terminal bucket.
+    // Crosses the real app -> TcpWorker -> mock phone path: target port 9
+    // makes the phone reply REP=0x09 (undefined) so the dial fails with a
+    // known reply-side reason. ok+fail+cancel must be exactly 1, with no
+    // double count from a second `running` read (review section 03).
+    {
+        const ExpAuth auth{"u", "p"};
+        SOCKET ln = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        sockaddr_in la{}; la.sin_family = AF_INET;
+        la.sin_addr.s_addr = inet_addr("127.0.0.1"); la.sin_port = 0;
+        bind(ln, (sockaddr*)&la, sizeof(la));
+        listen(ln, 4);
+        sockaddr_in got{}; int gl = sizeof(got);
+        getsockname(ln, (sockaddr*)&got, &gl);
+        SOCKET app = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        connect(app, (sockaddr*)&got, sizeof(got));
+        SOCKET accepted = accept(ln, nullptr, nullptr);
+        bool worker_started = false;
+        if (app != INVALID_SOCKET && accepted != INVALID_SOCKET) {
+            auto sess = std::make_shared<TcpSession>();
+            sess->client.store(accepted);
+            static std::atomic<int> inv_budget{0};
+            static TcpRegistry inv_reg;
+            static std::atomic<bool> inv_running{true};
+            static auto inv_stats = std::make_shared<EngineStats>();
+            static auto inv_log = [](const std::wstring&) {};
+            const uint64_t ok0 = inv_stats->socks_ok.load();
+            const uint64_t fail0 = inv_stats->socks_fail.load();
+            const uint64_t cancel0 = inv_stats->dial_cancel.load();
+            const uint64_t invalid0 = inv_stats->fail_reply_invalid.load();
+            inv_budget.fetch_add(1);
+            { std::lock_guard<std::mutex> lk(inv_reg.mtx);
+              inv_reg.live.push_back(sess); }
+            NatEntry ne{};
+            ne.orig_dst_ip = ntohl(inet_addr("203.0.113.7"));
+            ne.orig_dst_port = 9;
+            ne.app_ip = inet_addr("127.0.0.1");
+            ne.flow_id = 99;
+            std::thread(TcpWorker, sess, ne, std::string("127.0.0.1"),
+                        kPhonePort, auth, (uint64_t)99, inv_log, &inv_reg,
+                        inv_stats, &inv_running, &inv_budget).detach();
+            worker_started = true;
+            for (int i = 0; i < 100 && inv_budget.load() > 0; ++i) Sleep(50);
+            const uint64_t d_ok = inv_stats->socks_ok.load() - ok0;
+            const uint64_t d_fail = inv_stats->socks_fail.load() - fail0;
+            const uint64_t d_cancel = inv_stats->dial_cancel.load() - cancel0;
+            const uint64_t d_invalid = inv_stats->fail_reply_invalid.load() - invalid0;
+            Check(d_ok + d_fail + d_cancel == 1 && d_fail == 1 &&
+                      d_cancel == 0 && d_invalid == 1,
+                  "one dial -> exactly one terminal bucket",
+                  "ok=" + std::to_string(d_ok) +
+                  " fail=" + std::to_string(d_fail) +
+                  " cancel=" + std::to_string(d_cancel) +
+                  " invalid-rep=" + std::to_string(d_invalid));
+        } else {
+            Check(false, "one dial -> exactly one terminal bucket",
+                  "loopback setup failed");
+        }
+        if (app != INVALID_SOCKET) closesocket(app);
+        // TcpSession/TcpWorker owns `accepted`; closing it here can close a
+        // recycled handle after the worker finished (review section 12).
+        if (!worker_started && accepted != INVALID_SOCKET) closesocket(accepted);
+        closesocket(ln);
+    }
+
+    // 19. v0.6.4: REP text is real hex, not decimal behind a fake "0x".
+    {
+        const ExpAuth auth{"u", "p"};
+        std::string err;
+        ExpConnectFail got = ExpConnectFail::None;
+        SOCKET s = ExpSocks5TcpConnect("127.0.0.1", kPhonePort, auth,
+                                       inet_addr("203.0.113.7"), htons(10),
+                                       &err, nullptr, nullptr, &got);
+        Check(s == INVALID_SOCKET && got == ExpConnectFail::ReplyInvalidRep &&
+                  err.find("REP=0xA") != std::string::npos &&
+                  err.find("REP=0x10") == std::string::npos,
+              "REP=0x0A is logged in real hex",
+              "reason=" + std::to_string((int)got) + " err=" + err);
+        if (s != INVALID_SOCKET) closesocket(s);
+    }
+
+    // 20. v0.6.4: RFC1929 version 0x01 is checked in BOTH serial and Fast.
+    for (int fast = 0; fast < 2; ++fast) {
+        const ExpAuth bad{"badver", "p"};
+        std::string err;
+        ExpConnectFail got = ExpConnectFail::None;
+        SOCKET s = fast
+            ? ExpSocks5TcpConnectFast("127.0.0.1", kPhonePort, bad,
+                  inet_addr("203.0.113.7"), htons(53), &err, nullptr, nullptr, &got)
+            : ExpSocks5TcpConnect("127.0.0.1", kPhonePort, bad,
+                  inet_addr("203.0.113.7"), htons(53), &err, nullptr, nullptr, &got);
+        Check(s == INVALID_SOCKET && got == ExpConnectFail::Auth &&
+                  err.find("RFC1929") != std::string::npos,
+              fast ? "Fast rejects bad auth version" : "Serial rejects bad auth version",
+              std::string("reason=") + std::to_string((int)got) + " err=" + err);
+        if (s != INVALID_SOCKET) closesocket(s);
+    }
+
+    // 21. v0.6.4: a reset during auth is I/O, not EOF or "auth rejected".
+    for (int fast = 0; fast < 2; ++fast) {
+        const ExpAuth bad{"rst", "p"};
+        std::string err;
+        ExpConnectFail got = ExpConnectFail::None;
+        SOCKET s = fast
+            ? ExpSocks5TcpConnectFast("127.0.0.1", kPhonePort, bad,
+                  inet_addr("203.0.113.7"), htons(53), &err, nullptr, nullptr, &got)
+            : ExpSocks5TcpConnect("127.0.0.1", kPhonePort, bad,
+                  inet_addr("203.0.113.7"), htons(53), &err, nullptr, nullptr, &got);
+        Check(s == INVALID_SOCKET && got == ExpConnectFail::Io,
+              fast ? "Fast classifies auth RST as I/O" : "Serial classifies auth RST as I/O",
+              std::string("reason=") + std::to_string((int)got) + " err=" + err);
+        if (s != INVALID_SOCKET) closesocket(s);
+    }
+
+    // 22. v0.6.4: one authenticated socket serves precheck + G0 + DNS pool.
+    {
+        const ExpAuth auth{"u", "p"};
+        std::string err;
+        ExpConnectFail got = ExpConnectFail::None;
+        int tcp_ms = 0, auth_ms = 0;
+        SOCKET s = ExpSocks5DialAndAuth("127.0.0.1", kPhonePort, auth, &err,
+                                        &tcp_ms, &auth_ms, &got);
+        bool ok = (s != INVALID_SOCKET);
+        if (ok)
+            ok = ExpSocks5ConnectAuthed(s, inet_addr("127.0.0.1"), htons(53),
+                                        &err, &got);
+        Check(ok && got == ExpConnectFail::None,
+              "precheck+G0 share one authenticated socket",
+              std::string("err=") + err + " tcp=" + std::to_string(tcp_ms) +
+              "ms auth=" + std::to_string(auth_ms) + "ms");
+        if (s != INVALID_SOCKET) closesocket(s);
     }
 
     std::printf("\n=== RESULT: %d passed, %d failed ===\n",

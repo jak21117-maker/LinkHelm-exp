@@ -7,7 +7,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
-import android.net.Uri
 import android.net.wifi.WifiManager
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pGroup
@@ -81,6 +80,8 @@ class HostService : Service() {
 
     private var proxyServer: ProxyServer? = null
     private var pendingServer: ProxyServer? = null
+    /** v0.6.6: single authenticated LH-Mux session host (TCP/DNS/UDP channels). */
+    private var muxHostServer: MuxHostServer? = null
     @Volatile
     private var httpProxyServer: HttpProxyServer? = null
     private var wakeLock: PowerManager.WakeLock? = null
@@ -89,17 +90,10 @@ class HostService : Service() {
     private lateinit var p2pManager: WifiP2pManager
     private lateinit var p2pChannel: WifiP2pManager.Channel
     private var preferredBand = 1 // 1 for 2.4GHz, 2 for 5GHz
-    /** beta1.0.55: set only when the user pressed Stop — used for logging, so
-     *  a teardown can be told apart from a silent system reclaim.
-     *
-     *  It deliberately NO LONGER gates the persisted sharing flag. beta1.0.54
-     *  left the flag set on every non-user teardown so the watchdog could
-     *  resurrect the service, and that was too aggressive: each resurrection
-     *  re-ran setupWifiDirectGroup() (removeGroup + createGroup), so the phone
-     *  kept re-forming the Wi-Fi Direct group under the laptop — which is what
-     *  dropped the PC's Wi-Fi and left the tunnel reporting "TCP/UDP 不通".
-     *  Keeping the phone alive is now done by staying in the foreground and
-     *  holding the locks, not by resurrect-rebuild loops. */
+    /** Set only when the user pressed Stop. onDestroy consults it: a user
+     *  stop clears the persisted sharing flag and the watchdog; a silent
+     *  system reclaim keeps both so the AlarmManager chain can restore the
+     *  service after process death (see v0.6.1 onDestroy). */
     @Volatile
     private var userStopped = false
 
@@ -139,17 +133,16 @@ class HostService : Service() {
         private const val WATCHDOG_INTERVAL_MS = 3 * 60 * 1000L
         private const val WATCHDOG_REQUEST_CODE = 1001
 
+        /** v0.6.1: single cancellable onTaskRemoved resume slot (replaces the
+         *  old 1s/6s dual-slot alarms that STOP could not cancel). */
+        private const val RESUME_REQUEST_CODE = 3002
+
         /**
-         * v1.5.33: (re)arm the AlarmManager watchdog tick. The alarm is
-         * registered with the SYSTEM, so it keeps firing even after the
-         * process is killed by aggressive OEM battery savers — the receiver
-         * then notices the missing service and brings it back. Safe to call
+         * (Re)arm the AlarmManager watchdog tick. The alarm is registered
+         * with the SYSTEM, so it keeps firing even after the process is
+         * killed by aggressive OEM battery savers — the receiver then
+         * notices the missing service and brings it back. Safe to call
          * repeatedly; each call replaces the previous tick.
-         *
-         * beta1.0.53 briefly used two staggered slots; beta1.0.54 goes back to
-         * one. The second slot doubled the wake-ups without measurably
-         * improving survival, and the extra moving parts made the failure mode
-         * much harder to reason about when 1.0.53 broke the connection.
          */
         fun scheduleWatchdog(context: Context) {
             val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
@@ -177,6 +170,20 @@ class HostService : Service() {
                 WATCHDOG_REQUEST_CODE,
                 Intent(context, HostWatchdogReceiver::class.java),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            try {
+                am.cancel(pi)
+            } catch (_: Exception) {
+            }
+        }
+
+        /** v0.6.1: cancel the session-resume alarm. Called on a user STOP so
+         *  a swiped task can never resurrect a stopped sharing session. */
+        fun cancelSessionResume(context: Context) {
+            val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            val pi = DebugUtils.restartPendingIntent(
+                context.applicationContext, RESUME_REQUEST_CODE,
+                Intent(context.applicationContext, HostService::class.java),
             )
             try {
                 am.cancel(pi)
@@ -335,6 +342,7 @@ class HostService : Service() {
             isServiceRunning = false
             prefs.edit().putBoolean("host_is_running_flag", false).apply()
             cancelWatchdog(this)
+            cancelSessionResume(this)
             stopGroupAndService()
             return START_NOT_STICKY
         }
@@ -363,11 +371,7 @@ class HostService : Service() {
         val notification = createNotification("Host is active")
 
         if (isServiceRunning) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                startForeground(2, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-            } else {
-                startForeground(2, notification)
-            }
+            startForegroundCompat(notification)
             acquireLocks()
             // beta1.0.54: a repeat onStartCommand must re-arm the watchdog —
             scheduleWatchdog(this)
@@ -384,11 +388,7 @@ class HostService : Service() {
             preferredBand = prefs.getInt("last_wifi_band", 1)
         }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(2, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        } else {
-            startForeground(2, notification)
-        }
+        startForegroundCompat(notification)
         acquireLocks()
 
         // beta1.0.54: the alarm is the only channel again (3 min).
@@ -588,6 +588,20 @@ class HostService : Service() {
         if (turboMode) server.applyTurboMode(true)
         server.start()
         Log.i("HostService", "Proxy binding 0.0.0.0:${config.port}, display=$displayIp on iface ${ifaceName ?: "?"} (epoch=$epoch)")
+        // v0.6.6: the mux listener is a non-fatal companion — a bind failure
+        // never downgrades the proven SOCKS5 path. Same credentials, same
+        // Wi-Fi Direct allow-list, one authenticated session per PC.
+        val mux = MuxHostServer(
+            MuxHostServer.Config(
+                port = 1084,
+                allowedClientRanges = listOf("127.0.0.0/8", cidrFor(displayIp)),
+                user = socksUser,
+                pass = socksPass
+            ),
+            { level, msg -> AndroidProxyLogger.log(level, msg, null) }
+        )
+        mux.start()
+        muxHostServer = mux
         thread(name = "HostService-ProxyWatch", isDaemon = true) {
             val bound = server.awaitStarted(BIND_TIMEOUT_MS)
             if (epoch != stateEpoch.get() || !isServiceRunning) {
@@ -619,11 +633,6 @@ class HostService : Service() {
             }
             pendingServer = null
             proxyServer = server
-            // v1.5.41: restore the SOCKS5 compatibility mode (Karing/Streisand) persisted
-            // toggle on every fresh share session.
-            val socksCompat = getSharedPreferences("linkhelm_prefs", MODE_PRIVATE)
-                .getBoolean("socks_compat_mode", false)
-            if (socksCompat) server.applyCompatMode(true)
             FileTransferLive.sync(this)
             // v1.4.0: independent HTTP proxy module (iPhone proxy-free / no-VPN clients).
             // Non-fatal: its failure never downgrades the SOCKS5 session.
@@ -713,20 +722,25 @@ class HostService : Service() {
         }
     }
 
+    private fun startForegroundCompat(notification: Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(2, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(2, notification)
+        }
+    }
+
     private fun failProxy(epoch: Long, code: String, detail: String) {
         if (epoch != stateEpoch.get()) return
         Log.e("HostService", "Proxy start failed: $code ($detail)")
         publishEndpoint("FAILED:$code")
-        proxyServer?.stop()
-        pendingServer?.stop()
-        httpProxyServer?.stop()
-        httpProxyServer = null
-        proxyServer = null
-        pendingServer = null
+        stopProxyLocked()
         updateNotification("✗ $code")
     }
 
     private fun stopProxyLocked() {
+        muxHostServer?.stop()
+        muxHostServer = null
         proxyServer?.stop()
         pendingServer?.stop()
         httpProxyServer?.stop()
@@ -812,7 +826,17 @@ class HostService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        Log.d("HostService", "App swiped — scheduling restart...")
+        // v0.6.1 (report 4.3): the old dual-slot 1s/6s alarms fired
+        // unconditionally — even after a user stop, a swiped task could
+        // resurrect a stopped session, and neither slot was cancellable.
+        // Now: one resume alarm, only while the sharing intent is genuinely
+        // still live, with a fixed request code that STOP cancels.
+        if (!isServiceRunning || userStopped || !isSharingFlagSet(applicationContext)) {
+            Log.d("HostService", "App swiped — no live sharing intent, no resume alarm")
+            super.onTaskRemoved(rootIntent)
+            return
+        }
+        Log.d("HostService", "App swiped while sharing — scheduling single resume alarm")
         val prefs = getSharedPreferences("linkhelm_prefs", Context.MODE_PRIVATE)
         val savedBand = prefs.getInt("last_wifi_band", preferredBand)
 
@@ -821,17 +845,12 @@ class HostService : Service() {
         }
 
         val alarmManager = getSystemService(Context.ALARM_SERVICE) as AlarmManager
-
-        for (slot in intArrayOf(0, 1)) {
-            val code = if (slot == 0) 1 else 2
-            val delayMs = if (slot == 0) 1_000L else 6_000L
-            val pendingIntent =
-                DebugUtils.restartPendingIntent(applicationContext, code, restartIntent)
-            DebugUtils.scheduleExactOrIdle(
-                alarmManager, SystemClock.elapsedRealtime() + delayMs,
-                pendingIntent, "HostService"
-            )
-        }
+        val pendingIntent =
+            DebugUtils.restartPendingIntent(applicationContext, RESUME_REQUEST_CODE, restartIntent)
+        DebugUtils.scheduleExactOrIdle(
+            alarmManager, SystemClock.elapsedRealtime() + 1_000L,
+            pendingIntent, "HostService"
+        )
 
         super.onTaskRemoved(rootIntent)
     }
@@ -861,9 +880,15 @@ class HostService : Service() {
     }
 
     private fun acquireLocks() {
+        // v0.6.1 (report 3.2): idempotent. Re-creating the objects on every
+        // start overwrote the old references; the leaked-but-still-held wake
+        // lock then kept the CPU awake with no way to release it. Reuse a
+        // held lock; only create+acquire when actually missing.
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LinkHelm::HostWakeLock")
-        wakeLock?.acquire()
+        if (wakeLock?.isHeld != true) {
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LinkHelm::HostWakeLock")
+            wakeLock?.acquire()
+        }
 
         val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
         // between packets — the main source of the "i/o timeout" blips clients saw.
@@ -871,8 +896,10 @@ class HostService : Service() {
             WifiManager.WIFI_MODE_FULL_LOW_LATENCY
         else
             WifiManager.WIFI_MODE_FULL_HIGH_PERF
-        wifiLock = wm.createWifiLock(mode, "LinkHelm::WifiLock")
-        wifiLock?.acquire()
+        if (wifiLock?.isHeld != true) {
+            wifiLock = wm.createWifiLock(mode, "LinkHelm::WifiLock")
+            wifiLock?.acquire()
+        }
     }
 
     private fun stopGroupAndService() {
@@ -889,11 +916,17 @@ class HostService : Service() {
     override fun onDestroy() {
         val prefs = getSharedPreferences("linkhelm_prefs", Context.MODE_PRIVATE)
         // Android never ran onDestroy() at all (a hard kill): there the flag is
-        if (!userStopped) {
-            Log.w("HostService", "onDestroy without a user stop — the system is reclaiming the service")
+        if (userStopped) {
+            prefs.edit().putBoolean("host_is_running_flag", false).apply()
+            cancelWatchdog(this)
+            cancelSessionResume(this)
+        } else {
+            // v0.6.1 (report 4.1): system reclaim (not a user stop). Keep the
+            // sharing flag and the watchdog armed so the AlarmManager chain —
+            // which survives process death — can restore the service. The old
+            // code cleared the flag here, silently disarming the recovery.
+            Log.w("HostService", "onDestroy without a user stop — system reclaim; keeping flag+watchdog for restore")
         }
-        prefs.edit().putBoolean("host_is_running_flag", false).apply()
-        cancelWatchdog(this)
         stateEpoch.incrementAndGet()
         stateHandler.removeCallbacksAndMessages(null)
         stopProxyLocked()

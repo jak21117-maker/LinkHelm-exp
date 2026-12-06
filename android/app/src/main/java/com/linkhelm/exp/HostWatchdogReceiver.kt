@@ -39,7 +39,12 @@ class HostWatchdogReceiver : BroadcastReceiver() {
         }
 
         Log.w("HostWatchdog", "sharing flag is ON but the service is gone — resurrecting")
-        val serviceIntent = Intent(context, HostService::class.java)
+        // v0.6.1: carry the saved band. A bare intent made onStartCommand fall
+        // back to band=1, silently switching a 5 GHz group to 2.4 GHz.
+        val prefs = context.getSharedPreferences("linkhelm_prefs", Context.MODE_PRIVATE)
+        val serviceIntent = Intent(context, HostService::class.java).apply {
+            putExtra("WIFI_BAND", prefs.getInt("last_wifi_band", 1))
+        }
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(serviceIntent)

@@ -29,7 +29,7 @@
 #include "exp_engine.h"
 
 // One version constant for the window title and the About dialog.
-#define LH_VERSION_W L"v0.6.0"
+#define LH_VERSION_W L"v0.6.7"
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "shell32.lib")
@@ -763,8 +763,9 @@ void SwitchPage(int which) {  // 0=conn 1=share
 // script + C++ ics module execute) ----
 
 std::wstring RunPowerShell(const std::wstring& script, DWORD timeoutMs) {
-    // under each other (real "script error" source). (2) Timeout is a
-    // GUID never printed, so the UI reported a failure. Display bug root.
+    // Runs via a temp .ps1 so (1) quoting layers cannot nest under each
+    // other (a real "script error" source), and (2) the temp file name is a
+    // GUID that is never printed, so the UI cannot report it as a failure.
     wchar_t tmp[MAX_PATH]{};
     GetTempPathW(MAX_PATH, tmp);
     std::wstring file = std::wstring(tmp) + L"lh_run_" +
@@ -998,7 +999,8 @@ void RefreshEthList() {
         SendMessageW(g_app.ics_eth_combo, CB_SETCURSEL, 0, 0);
 }
 
-// The 1.1.x reconnect governor below is kept verbatim from 1.1.3 — only
+// Reconnect governor: manual reconnects are serialized below; nothing in
+// here touches WLAN state.
 
 // beta1.1.2: every access to g_app.exp goes through this lock. A retry loop
 // and a user Disconnect used to race over the same unique_ptr -> crash.
@@ -1133,8 +1135,9 @@ static void ConnectWithRetry(linkhelm::ExpConfig cfg) {
     g_app.reconnect_busy.store(false);
 }
 
-// beta1.1.2: quitting must not run Stop() on the GUI thread (that was the
-// only post WM_APP+15 (=> DestroyWindow => PostQuitMessage) when done, so
+// Quitting must not run Stop() on the GUI thread: the background teardown
+// posts WM_APP+15 (=> DestroyWindow => PostQuitMessage) when done, so the
+// message pump stays alive until every worker has exited.
 static void RequestQuit() {
     if (g_app.quitting.exchange(true)) return;
     g_app.abort_reconnect.store(true);
@@ -1155,7 +1158,7 @@ void WorkerDisconnect() {
     // abort flag every 25ms), then clean up under the same lock
     for (int i = 0; i < 1200 && g_app.reconnect_busy.load(); ++i) Sleep(25);
     StopEngineSafe();
-    Log(L"[exp] disconnected, capture closed and routes restored");
+    Log(L"[exp] disconnected, capture closed");
     UiEnable(g_app.conn_btn, TRUE);
     UiEnable(g_app.disc_btn, FALSE);
     g_app.conn_busy.store(false);
@@ -1683,15 +1686,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                               L"用户名/密码认证）。不含商店加速；连接、共享(ICS)、"
                               L"文件传输功能与主线一致。\n\n"
                               L"【" LH_VERSION_W L" 更新】\n"
-                              L"· DNS 统一调度：PC 与手机端各用一个共享入口完成 DNS "
-                              L"构包、应答匹配与探测，UI 与看门狗直接调用；应答校验"
-                              L"采用无符号事务 ID 与正确 opcode 掩码。\n"
-                              L"· 运行效率：共享子进程执行器（有界排水+退出码）、"
-                              L"统计字段表、UI 控件/字体复用，以及手机端拒绝路径"
-                              L"避免整表复制；一次探测复用单个 UDP 关联。\n"
-                              L"· 日志与统计口径：目标服务器失败与代理链路异常分开"
-                              L"计数，正常取消不计入失败；默认日志只输出周期汇总，"
-                              L"明细保留在详细日志。\n"
+                              L"· 三路复用修通：Mux 后端 TCP 成功分支不再"
+                              L"被误判为拨号失败；端点地址/DNS/UDP 编解码"
+                              L"双端统一（黄金向量锁定）。\n"
+                              L"· 会话稳定：握手与 ACK 等待不再空等 15 秒；"
+                              L"认证失败不再死锁读线程；流释放同时注销并"
+                              L"通知手机取消远端拨号。\n"
+                              L"· 误报修正：限额记 admission、本地等待超时"
+                              L"记 ack-timeout，不再冒充目标故障；字节"
+                              L"计数去掉桥接双计。\n"
+                              L"· 安卓瘦身：R8 + 资源裁剪 + 移除未用依赖，"
+                              L"APK 显著缩小。\n"
                               L"历史版本说明见 CHANGELOG。\n\n"
                               L"【开源组件】\n"
                               L"· WinDivert — 数据包捕获/注入，LGPL-2.1/GPL-2.0 双许可，"
@@ -1717,16 +1722,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                               L"Store boost removed; connect, sharing (ICS) and "
                               L"file transfer unchanged.\n\n"
                               L"[" LH_VERSION_W L" updates]\n"
-                              L"\u00b7 Unified DNS scheduling: one shared entry on each side"
-                              L"builds queries, matches replies and probes; the UI and the"
-                              L"watchdog call it directly. Unsigned transaction IDs and the"
-                              L"correct opcode mask are used for reply validation.\n"
-                              L"\u00b7 Runtime efficiency: a shared child-process runner with"
-                              L"bounded drain, table-driven stats, reused UI controls/fonts,"
-                              L"and no whole-map metrics copy on the phone reject path.\n"
-                              L"\u00b7 Clearer stats and logs: target-side failures are counted"
-                              L"separately from proxy-link errors, cancellations are not"
-                              L"failures, and default logs show periodic summaries only.\n"
+                              L"\u00b7 Shared startup handshake: precheck and G0 reuse one"
+                              L"authenticated socket, which then seeds the DNS pool;"
+                              L"one less dial and auth per successful start.\n"
+                              L"\u00b7 Single-source counters: the duplicate up-other bucket is"
+                              L"gone, legacy upstream_fail is derived from leaf buckets,"
+                              L"and dial / I/O / internal errors are explicit.\n"
+                              L"\u00b7 Accurate classification: RFC1929 version check, real hex"
+                              L"REP, and distinct timeout / reset / EOF reasons shared by"
+                              L"the serial and Fast paths.\n"
                               L"See CHANGELOG for history.\n\n"
                               L"[Open source]\n"
                               L"\u00b7 WinDivert - packet capture/injection, "
@@ -1858,10 +1862,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             DestroyWindow(hwnd);
             return 0;
         case WM_APP + 16: {  // v0.5.0: phone lost -> auto-disconnect, NO reconnect
-            // Engine already faulted + stopped capture itself. Tear down the
-            // remaining state on a worker, then reset the connect UI. Do NOT
-            // set abort_reconnect here (that is for user Disconnect) and do
-            // NOT post WM_APP+14: the user reconnects manually when ready.
+            // Engine already faulted + stopped capture itself. Tear down
+            // the remaining state on a worker, then reset the connect UI.
+            // abort_reconnect=true blocks any in-flight auto-retry loop (the
+            // policy here is manual reconnect); WM_APP+14 is NOT posted so
+            // the user reconnects when ready.
             g_app.abort_reconnect.store(true);
             std::thread([] {
                 StopEngineSafe();

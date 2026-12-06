@@ -12,6 +12,9 @@
 
 #include "exp_socks5.h"
 #include "net_control.h"
+#include "capture_filter.h"
+#include "lh_mux_net.h"
+#include "lh_mux.h"
 
 // NOTE: all libstdc++ headers MUST come before the Windows/SAL headers —
 // sal.h `#define __out` (and friends) poisons STL internals otherwise.
@@ -484,6 +487,10 @@ inline bool TryAcquireBudget(std::atomic<int>& budget, int limit) {
 void ResetClose(SOCKET& s);
 
 struct TcpSession {
+    // v0.6.6 P0: publishing the remote leg and closing it must be one
+    // serialized decision. Previously Stop could slip between the running
+    // check and remote.store() and leave a dead handle published.
+    std::mutex life_mtx;
     // Handles are atomics: Stop() and the owning worker may both decide to
     // close, and exactly one of them must win (see CloseOnce).
     std::atomic<SOCKET> client{INVALID_SOCKET};  // accepted (reflected) socket
@@ -507,6 +514,7 @@ struct TcpSession {
     // an unrelated socket. Whoever flips the atomic to INVALID_SOCKET first
     // performs the shutdown+close; every later caller is a no-op.
     void CloseOnce() {
+        std::lock_guard<std::mutex> lk(life_mtx);
         SOCKET c = client.exchange(INVALID_SOCKET);
         if (c != INVALID_SOCKET) {
             if (want_reset.exchange(false)) ResetClose(c);
@@ -517,6 +525,14 @@ struct TcpSession {
             shutdown(r, SD_BOTH);
             closesocket(r);
         }
+    }
+    // Returns false when Stop/finalize already won the race.
+    bool PublishRemote(SOCKET r, bool still_alive) {
+        std::lock_guard<std::mutex> lk(life_mtx);
+        if (!still_alive || finalized.load() ||
+            client.load() == INVALID_SOCKET) return false;
+        remote.store(r);
+        return true;
     }
 };
 
@@ -580,6 +596,7 @@ struct EngineStats {
     std::atomic<uint64_t> dns_ok{0};
     std::atomic<uint64_t> dns_fail{0};
     std::atomic<uint64_t> udp_drop{0};   // fail-closed drops (QUIC etc.)
+    std::atomic<uint64_t> udp_cancel{0}; // normal Stop during ASSOCIATE
     std::atomic<uint64_t> ipv6_drop{0};  // IPv6 egress denied (no IPv6 SOCKS5)
     std::atomic<uint64_t> blocked{0};    // deliberately dropped, never leaked
     // Proof of full capture: anything neither proxied nor deliberately
@@ -627,20 +644,28 @@ struct EngineStats {
     std::atomic<uint64_t> dial_reject{0};
     std::atomic<uint64_t> fail_timeout{0};
     std::atomic<uint64_t> fail_eof{0};
-    std::atomic<uint64_t> fail_rejected{0};
     std::atomic<uint64_t> fail_protocol{0};
     std::atomic<uint64_t> fail_io{0};
+    std::atomic<uint64_t> fail_dial{0};       // LAN dial, not generic I/O
+    std::atomic<uint64_t> fail_internal{0};   // unknown/internal classification
     // v0.6.0: target-side failures are NOT link failures. A single slow
     // destination must never inflate the phone/link outage counters.
     std::atomic<uint64_t> fail_upstream_timeout{0};
     std::atomic<uint64_t> fail_upstream_refused{0};
     std::atomic<uint64_t> fail_upstream_unreachable{0};
-    std::atomic<uint64_t> fail_upstream_general{0};
+    // v0.6.4: no duplicate "other REP" bucket is stored. The legacy
+    // upstream_fail figure is DERIVED from these leaf buckets when logged.
+    std::atomic<uint64_t> fail_reply_unknown{0};      // REP=0x01
+    std::atomic<uint64_t> fail_reply_protocol{0};     // REP=0x02/0x07/0x08
+    std::atomic<uint64_t> fail_reply_invalid{0};      // undefined REP
     std::atomic<uint64_t> fail_auth{0};
+    std::atomic<uint64_t> fail_admission{0};   // mux flow/quota limit (NOT target)
+    std::atomic<uint64_t> fail_ack_timeout{0}; // mux open-verdict wait expired
     std::atomic<uint64_t> nat_collision{0};
     // A pooled SOCKS5 link closed by the peer: first reuse fails, one redial.
     std::atomic<uint64_t> dns_pool_reuse_fail{0};
-    std::atomic<uint64_t> dns_pool_redial_ok{0};
+    std::atomic<uint64_t> dns_pool_redial_connected{0};
+    std::atomic<uint64_t> dns_pool_redial_query_ok{0};
     std::atomic<uint64_t> dns_up_connect_fail{0};
     std::atomic<uint64_t> dns_up_send_fail{0};
     std::atomic<uint64_t> dns_up_recv_fail{0};
@@ -660,7 +685,6 @@ struct EngineStats {
     std::atomic<uint64_t> anticheat_direct_packets{0};
     std::atomic<uint64_t> anticheat_direct_flows{0};
     // UDP reply injection, split out of the global inject counters.
-    std::atomic<uint64_t> udp_inject_ok{0};
     std::atomic<uint64_t> udp_inject_fail{0};
     // Close-reason census: which side actually terminated the flow.
 };
@@ -747,7 +771,6 @@ struct ExpPolicy {
     bool ipv6_allow = false;        // false = block global IPv6 egress
     bool aaaa_suppress = true;      // true  = NOERROR/empty for AAAA
     bool firewall_allow = false;    // true  = install inbound allow rule
-    int  concurrency = 0;           // 0 = adaptive (ProxyBridge/Tqk style)
     // Diagnostics are opt-in; abnormal flows are always logged.
     bool flow_log = false;          // true = verbose per-flow lifecycle
     int  stats_interval_s = 60;     // aggregate line cadence (seconds)
@@ -765,6 +788,11 @@ struct ExpPolicy {
     bool phone_liveness = true;     // master switch
     int  probe_interval_s = 10;     // 10s x 3 strikes = 30s to declare loss
     int  probe_strikes = 3;
+    // v0.6.6: explicit mux selection activates the real 3-channel backend;
+    // legacy remains the default and auto never silently switches.
+    mux::TransportMode transport_mode = mux::TransportMode::Legacy;
+    // HostMuxServer listener on the phone. Single authenticated TCP session.
+    int  mux_port = 1084;
 };
 
 // Single global read-only switch, published once from Start(). Every log
@@ -790,6 +818,19 @@ static void WarnLog(const std::function<void(const std::wstring&)>& log,
     if (prev != 0 && now - prev < 30000) return;
     if (!last.compare_exchange_strong(prev, now)) return;
     log(msg);
+}
+
+// v0.6.4: the hot dial-failure path formats its detailed text only after the
+// 30 s per-category throttle has been won.
+template <class Builder>
+static void WarnLogLazy(const std::function<void(const std::wstring&)>& log,
+                        Builder&& build, WarnCat cat = WarnCat::kOther) {
+    auto& last = g_warn_cat_ms[static_cast<int>(cat)];
+    uint64_t now = GetTickCount64();
+    uint64_t prev = last.load();
+    if (prev != 0 && now - prev < 30000) return;
+    if (!last.compare_exchange_strong(prev, now)) return;
+    log(build());
 }
 
 // Win32 profile API: wide paths, no exceptions (build uses -fno-exceptions),
@@ -827,7 +868,6 @@ ExpPolicy LoadPolicy() {
     p.firewall_allow = is(L"FirewallInboundAllow", L"0", L"1");
     p.flow_log = is(L"FlowLog", L"0", L"1");
     num(L"StatsIntervalSec", 30, 5, 300, &p.stats_interval_s);
-    num(L"ConnectConcurrency", 0, 1, 64, &p.concurrency);
     // relay_mode 1/2 caveat: the native route has NO Internet, so direct-
     // bypassed anti-cheat processes go offline there; mode 0 keeps them on
     // the SOCKS5 relay (higher RTT, online).
@@ -836,6 +876,9 @@ ExpPolicy LoadPolicy() {
     if (rm >= 0 && rm <= 2) p.relay_mode = rm;
     // (CONNECT_REPLY_MISSING on the real phone; ~1ms gain only). Opt-in via 1.
     p.fast_handshake = is(L"FastHandshake", L"0", L"1");
+    read(L"TransportMode", L"legacy");
+    p.transport_mode = mux::ParseTransportMode(buf);
+    num(L"MuxPort", 1084, 1024, 65535, &p.mux_port);
     p.phone_liveness = !is(L"PhoneLiveness", L"1", L"0");
     num(L"ProbeIntervalSec", 10, 2, 60, &p.probe_interval_s);
     num(L"ProbeStrikes", 3, 2, 10, &p.probe_strikes);
@@ -857,21 +900,13 @@ ExpPolicy LoadPolicy() {
 //     fallback a real chance and lets the engine remap the query to a
 //     public resolver.
 std::string BuildCaptureFilter(const std::string& phone8, uint16_t local_port) {
-    std::string f =
-        "(outbound and !loopback and !impostor and ip.DstAddr != " +
-        phone8 + " and (tcp or udp))";
-    // DNS to the phone itself must be captured so it can be remapped.
-    f += " or (outbound and !loopback and !impostor and ip.DstAddr == " +
-         phone8 + " and udp.DstPort == 53)";
-    f += " or (outbound and !loopback and !impostor and ipv6)";
-    f += " or (tcp.SrcPort == " + std::to_string(local_port) +
-         " and !impostor)";
-    return f;
+    return BuildCaptureFilterText(phone8, local_port);
 }
 
-// and the actual sent length at all five call sites, so an inbound injection
-// with a wrong IfIdx/SubIfIdx silently vanished while the log happily said
-// "captured". A capture is not a forward; this is the evidence line.
+// WdInject verifies both the send call result and the actual sent length;
+// skipping that check made an inbound injection with a wrong IfIdx/SubIfIdx
+// silently vanish while the log happily said "captured". A capture is not a
+// forward; this is the evidence line.
 bool WdInject(HANDLE divert, const WD& wd, void* pkt, UINT len,
               const WINDIVERT_ADDRESS* addr,
               const wchar_t* what,
@@ -1189,7 +1224,7 @@ ProbeOutcome ProbeUdp(const std::vector<std::string>& servers, uint16_t id,
             out.rcode = m.rcode;
         }
         closesocket(s);
-        if (out.ok) break;
+        // (out.ok is never true here: the success path returned directly)
     }
     return out;
 }
@@ -1449,6 +1484,30 @@ void DnsWorker(HANDLE divert, WD wd, std::string phone8, uint16_t phone_port,
         if (qlen <= 0 || qlen > 4096) break;  // absurd query — drop
         // (cache hits are answered in the capture thread before this worker
         // starts — see the DNS branch of MainLoop.)
+        // v0.6.6: the mux backend issues each cache miss as one short
+        // transaction on the already authenticated session. No per-query
+        // SOCKS dial, no TCP/53 pool on the PC side; the phone owns the pool.
+        if (mux::g_mux_active.load() && mux::g_mux_session) {
+            std::string mux_err;
+            if (mux::g_mux_session->QueryDns(upstream_ip_net, dns_port_net,
+                                             query.data(), query.size(),
+                                             &reply, &mux_err) &&
+                !reply.empty()) {
+                DnsCacheStore(&g_app_dns_cache, query, reply, upstream_ip_net);
+                ok = InjectUdpReply(divert, wd, reply_src_ip_net, dns_port_net,
+                                    app_ip_net, app_port_net, reply.data(),
+                                    reply.size(), if_idx, sub_if_idx, stats,
+                                    log, L"DNS reply (mux)");
+            } else {
+                WarnLog(log, L"[exp] Mux DNS query failed (" +
+                    FromUtf8(mux_err) + L") - fail-closed, no direct DNS",
+                    WarnCat::kDns);
+            }
+            dns_budget->fetch_sub(1);
+            if (ok) stats->dns_ok.fetch_add(1);
+            else stats->dns_fail.fetch_add(1);
+            return;
+        }
         // Pooled links are endpoint-keyed: a link dialed to resolver A is
         // never handed to a query addressed to resolver B. A link the phone
         // closed while idle fails its first use, so retire it and redial ONCE
@@ -1456,12 +1515,16 @@ void DnsWorker(HANDLE divert, WD wd, std::string phone8, uint16_t phone_port,
         // One cache miss costs at most one fresh dial, never two.
         SOCKET s = DnsPoolTake(g_app_dns_pool.links, g_app_dns_pool.mtx,
                                upstream_ip_net, dns_port_net);
-        bool pooled = (s != INVALID_SOCKET);
+        // Attribution is per attempt: a pooled link can fail once, the
+        // redial is a separate fact (connected + query ok), and a fresh dial
+        // failure must never be charged as a pool reuse failure.
+        const bool first_was_pooled = (s != INVALID_SOCKET);
+        bool redialed = false;
         const auto dns_deadline = std::chrono::steady_clock::now() +
                                   std::chrono::seconds(20);
         for (int attempt = 0; attempt < 2 && !ok; ++attempt) {
             if (s == INVALID_SOCKET) {
-                if (attempt > 0 && !pooled) break;  // fresh dial failed once
+                if (attempt > 0 && !first_was_pooled) break;  // fresh dial failed once
                 std::string err;
                 s = ExpSocks5TcpConnect(phone8, phone_port, auth,
                                         upstream_ip_net, dns_port_net, &err);
@@ -1469,7 +1532,10 @@ void DnsWorker(HANDLE divert, WD wd, std::string phone8, uint16_t phone_port,
                     stats->dns_up_connect_fail.fetch_add(1);
                     break;
                 }
-                if (attempt > 0) stats->dns_pool_redial_ok.fetch_add(1);
+                if (attempt > 0) {
+                    stats->dns_pool_redial_connected.fetch_add(1);
+                    redialed = true;
+                }
             }
             DWORD tmo = 1000;  // bound a single recv; the loop owns the deadline
             setsockopt(s, SOL_SOCKET, SO_RCVTIMEO,
@@ -1482,7 +1548,8 @@ void DnsWorker(HANDLE divert, WD wd, std::string phone8, uint16_t phone_port,
                 if (fail_stage == 1) stats->dns_up_send_fail.fetch_add(1);
                 else if (fail_stage == 3) stats->dns_up_proto_fail.fetch_add(1);
                 else stats->dns_up_recv_fail.fetch_add(1);
-                if (pooled) stats->dns_pool_reuse_fail.fetch_add(1);
+                if (attempt == 0 && first_was_pooled)
+                    stats->dns_pool_reuse_fail.fetch_add(1);
                 closesocket(s);
                 s = INVALID_SOCKET;
                 continue;  // one redial, only after a pooled-link failure
@@ -1491,6 +1558,7 @@ void DnsWorker(HANDLE divert, WD wd, std::string phone8, uint16_t phone_port,
             DnsPoolReturn(g_app_dns_pool.links, g_app_dns_pool.mtx, g_app_dns_pool.cap,
                           s, upstream_ip_net, dns_port_net);
             reply = std::move(rbuf);
+            if (redialed) stats->dns_pool_redial_query_ok.fetch_add(1);
             ok = true;   // reply ready; the enclosing do{} injects it below
         }
         if (ok) DnsCacheStore(&g_app_dns_cache, query, reply, upstream_ip_net);
@@ -1510,6 +1578,51 @@ void DnsWorker(HANDLE divert, WD wd, std::string phone8, uint16_t phone_port,
     dns_budget->fetch_sub(1);
 }
 
+// One mutually exclusive classification of a COMPLETED failed dial.
+// No running check, no socket close, no logging: the caller commits the
+// terminal state once, after all lifecycle checks are done (review P0).
+void CountDialFailure(EngineStats& stats, ExpConnectFail reason) {
+    switch (reason) {
+        case ExpConnectFail::UpstreamTimeout:
+            stats.fail_upstream_timeout.fetch_add(1); break;
+        case ExpConnectFail::UpstreamRefused:
+            stats.fail_upstream_refused.fetch_add(1); break;
+        case ExpConnectFail::UpstreamUnreachable:
+            stats.fail_upstream_unreachable.fetch_add(1); break;
+        case ExpConnectFail::ReplyUnknown:
+            stats.fail_reply_unknown.fetch_add(1); break;
+        case ExpConnectFail::ReplyProtocol:
+            stats.fail_reply_protocol.fetch_add(1); break;
+        case ExpConnectFail::ReplyInvalidRep:
+            stats.fail_reply_invalid.fetch_add(1); break;
+        case ExpConnectFail::Auth:          stats.fail_auth.fetch_add(1); break;
+        case ExpConnectFail::Admission:
+            stats.fail_admission.fetch_add(1); break;
+        case ExpConnectFail::AckTimeout:
+            stats.fail_ack_timeout.fetch_add(1); break;
+        case ExpConnectFail::ReplyTimeout:  stats.fail_timeout.fetch_add(1); break;
+        case ExpConnectFail::ReplyEof:      stats.fail_eof.fetch_add(1); break;
+        case ExpConnectFail::Protocol:      stats.fail_protocol.fetch_add(1); break;
+        case ExpConnectFail::Dial:          stats.fail_dial.fetch_add(1); break;
+        case ExpConnectFail::Io:            stats.fail_io.fetch_add(1); break;
+        case ExpConnectFail::None:
+        default:                            stats.fail_internal.fetch_add(1); break;
+    }
+}
+
+// Detailed failure text is built ONLY when a log will actually emit it.
+// The actual RST decision belongs to CloseOnce, not to this text.
+std::wstring DialFailDetail(uint64_t flow_id, const std::string& err,
+                            int dial_ms, const ExpSocks5Timing& tm,
+                            uint32_t local_ip, const std::wstring& dstw) {
+    return L"[exp] #" + std::to_wstring(flow_id) + L" dial failed (" +
+           FromUtf8(err) + L", total " + std::to_wstring(dial_ms) +
+           L"ms | tcp " + std::to_wstring(tm.tcp_ms) + L"ms / auth " +
+           std::to_wstring(tm.auth_ms) + L"ms / CONNECT " +
+           std::to_wstring(tm.connect_ms) + L"ms | local src " +
+           IpW(local_ip) + L") -> " + dstw;
+}
+
 // decrement because Stop waits for budget==0 and only then tears down shared
 void SessionFinalize(const std::shared_ptr<TcpSession>& s, TcpRegistry* reg,
                      const std::shared_ptr<EngineStats>& stats,
@@ -1526,6 +1639,90 @@ void SessionFinalize(const std::shared_ptr<TcpSession>& s, TcpRegistry* reg,
     stats->bytes_up.fetch_add(s->up.load());
     stats->bytes_down.fetch_add(s->down.load());
     if (budget) budget->fetch_sub(1);
+}
+
+// Loopback bridge: existing Pump threads keep their socket-based code while
+// the remote leg is a logical mux flow on one authenticated session.
+static bool MakeLoopbackPair(SOCKET* app_side, SOCKET* mux_side) {
+    *app_side = *mux_side = INVALID_SOCKET;
+    SOCKET listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listener == INVALID_SOCKET) return false;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (bind(listener, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) ==
+            SOCKET_ERROR || listen(listener, 1) == SOCKET_ERROR) {
+        closesocket(listener); return false;
+    }
+    int len = sizeof(addr);
+    getsockname(listener, reinterpret_cast<sockaddr*>(&addr), &len);
+    SOCKET a = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (a == INVALID_SOCKET) { closesocket(listener); return false; }
+    if (::connect(a, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) ==
+        SOCKET_ERROR) {
+        closesocket(a); closesocket(listener); return false;
+    }
+    SOCKET b = ::accept(listener, nullptr, nullptr);
+    closesocket(listener);
+    if (b == INVALID_SOCKET) { closesocket(a); return false; }
+    *app_side = a; *mux_side = b;
+    return true;
+}
+
+static void MuxTcpBridge(std::shared_ptr<mux::MuxFlow> flow, SOCKET leg,
+                         uint64_t fid) {
+    static thread_local char buf[65536];
+    // v0.6.7 P0 (review 10): half-close correct. One direction finishing
+    // retires ONLY that direction; the bridge lives until both end. The old
+    // 30 s idle cap killed long-lived idle connections.
+    bool up_done = false, down_done = false;
+    while (!up_done || !down_done) {
+        if (!up_done) {
+            fd_set rd;
+            FD_ZERO(&rd);
+            FD_SET(leg, &rd);
+            timeval tv{0, 100000};
+            const int r = ::select(0, &rd, nullptr, nullptr, &tv);
+            if (r > 0 && FD_ISSET(leg, &rd)) {
+                const int n = ::recv(leg, buf, sizeof(buf), 0);
+                if (n > 0) {
+                    // MuxFlow::Send chunks internally (frame cap 65528), so a
+                    // 65536-byte pump read can no longer fail silently.
+                    if (!flow->Send(reinterpret_cast<const uint8_t*>(buf),
+                                    static_cast<size_t>(n))) up_done = true;
+                } else {
+                    // Local app closed its write side -> propagate a FIN and
+                    // keep draining downstream until the peer FIN arrives.
+                    flow->SendFin();
+                    up_done = true;
+                }
+            }
+        }
+        const int n = flow->Recv(reinterpret_cast<uint8_t*>(buf),
+                                 sizeof(buf), up_done ? 100 : 0);
+        if (n > 0) {
+            int off = 0;
+            bool wfail = false;
+            while (off < n) {
+                const int w = ::send(leg, buf + off, n - off, 0);
+                if (w <= 0) { wfail = true; break; }
+                off += w;
+            }
+            if (wfail) down_done = true;
+        } else if (n == 0) {
+            ::shutdown(leg, SD_SEND);  // peer FIN: half-close toward the app
+            down_done = true;
+        } else if (n == -1) {
+            ::shutdown(leg, SD_BOTH);  // stream reset / session lost
+            down_done = true;
+        }
+        // n == -2 (recv timeout) just paces the loop.
+    }
+    (void)fid;
+    flow->Release();
+    ::shutdown(leg, SD_BOTH);
+    closesocket(leg);
 }
 
 void TcpWorker(std::shared_ptr<TcpSession> s, NatEntry entry,
@@ -1553,9 +1750,17 @@ void TcpWorker(std::shared_ptr<TcpSession> s, NatEntry entry,
     uint32_t local_ip = 0;
     SOCKET r = INVALID_SOCKET;
     ExpConnectFail reason = ExpConnectFail::None;
-    // timeout is now 15 s (exp_socks5.cpp), matching the phone's 15 s upstream
-    // dial budget, so a slow-but-winnable dial is no longer RST at 6 s. A
-    if (running->load()) {
+    // reply budget is kConnectReplyMs = 18 s (exp_socks5.cpp), above the
+    // phone's 15 s upstream dial budget, so a slow-but-winnable dial is no
+    // longer RST before the phone answers. A
+    std::shared_ptr<mux::MuxFlow> mux_flow;
+    if (running->load() && mux::g_mux_active.load() && mux::g_mux_session) {
+        mux_flow = mux::g_mux_session->OpenTcp(htonl(entry.orig_dst_ip),
+                                               htons(entry.orig_dst_port),
+                                               &reason, &err);
+        if (!mux_flow && reason == ExpConnectFail::None)
+            reason = ExpConnectFail::Io;
+    } else if (running->load()) {
         if (g_fast_handshake.load()) {
             r = ExpSocks5TcpConnectFast(phone_ip, phone_port, auth,
                                         htonl(entry.orig_dst_ip),
@@ -1567,27 +1772,8 @@ void TcpWorker(std::shared_ptr<TcpSession> s, NatEntry entry,
                                     htons(entry.orig_dst_port), &err, &tm,
                                     &local_ip, &reason);
         }
-        if (r == INVALID_SOCKET) {
-            if (running->load()) {
-                switch (reason) {
-                    // Target-side: one destination failed; the link is fine.
-                    case ExpConnectFail::UpstreamTimeout:
-                        stats->fail_upstream_timeout.fetch_add(1); break;
-                    case ExpConnectFail::UpstreamRefused:
-                        stats->fail_upstream_refused.fetch_add(1); break;
-                    case ExpConnectFail::UpstreamUnreachable:
-                        stats->fail_upstream_unreachable.fetch_add(1); break;
-                    case ExpConnectFail::UpstreamGeneral:
-                        stats->fail_upstream_general.fetch_add(1); break;
-                    // Link-side: phone / proxy path failed.
-                    case ExpConnectFail::Auth:   stats->fail_auth.fetch_add(1); break;
-                    case ExpConnectFail::ReplyTimeout: stats->fail_timeout.fetch_add(1); break;
-                    case ExpConnectFail::ReplyEof:   stats->fail_eof.fetch_add(1); break;
-                    case ExpConnectFail::Protocol:   stats->fail_protocol.fetch_add(1); break;
-                    default:                         stats->fail_io.fetch_add(1); break;
-                }
-            }
-        }
+        // Failed-dial accounting is committed ONCE in the terminal block
+        // below, after `running` is sampled a single time (v0.6.3 P0).
     } else {
         stats->dial_cancel.fetch_add(1);
         // A normal Stop is not an error: keep this in the detailed log only.
@@ -1602,31 +1788,38 @@ void TcpWorker(std::shared_ptr<TcpSession> s, NatEntry entry,
         std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
         .count());
 
-    if (r == INVALID_SOCKET) {
+    // v0.6.7 P0: the verdict must consider BOTH backends. A successful
+    // Mux OpenTcp leaves r == INVALID_SOCKET on purpose - it is not a dial
+    // failure (v0.6.6 shipped this branch dead: every mux TCP flow was
+    // misclassified and reset before any byte flowed).
+    const bool opened = (mux_flow != nullptr) || (r != INVALID_SOCKET);
+    if (!opened) {
+        // One terminal decision: success / failure / cancel are exclusive.
         const bool cancelled = !running->load();
         if (cancelled) {
-            stats->dial_cancel.fetch_add(1);  // reason switch above was skipped
+            stats->dial_cancel.fetch_add(1);
+            if (g_flow_log.load())
+                log(L"[exp] #" + std::to_wstring(flow_id) +
+                    L" cancelled during dial (engine stopped) -> " + dstw);
         } else {
             stats->socks_fail.fetch_add(1);
-        }
-        const bool target_failure =
-            reason == ExpConnectFail::UpstreamTimeout ||
-            reason == ExpConnectFail::UpstreamRefused ||
-            reason == ExpConnectFail::UpstreamUnreachable ||
-            reason == ExpConnectFail::UpstreamGeneral;
-        const std::wstring detail = L"[exp] #" + std::to_wstring(flow_id) +
-            L" dial failed (" + FromUtf8(err) + L", total " +
-            std::to_wstring(dial_ms) + L"ms | tcp " +
-            std::to_wstring(tm.tcp_ms) + L"ms / auth " +
-            std::to_wstring(tm.auth_ms) + L"ms / CONNECT " +
-            std::to_wstring(tm.connect_ms) + L"ms | local src " +
-            IpW(local_ip) + L") -> " + dstw + L" -> RST sent to app";
-        if (cancelled || target_failure) {
-            // Counted and summarized in the periodic stats line. Detailed
-            // diagnostics still keep the exact reason and stage timings.
-            if (g_flow_log.load()) log(detail);
-        } else {
-            WarnLog(log, detail, WarnCat::kConnect);
+            CountDialFailure(*stats, reason);
+            const bool target_failure =
+                reason == ExpConnectFail::UpstreamTimeout ||
+                reason == ExpConnectFail::UpstreamRefused ||
+                reason == ExpConnectFail::UpstreamUnreachable ||
+                reason == ExpConnectFail::ReplyUnknown ||
+                reason == ExpConnectFail::ReplyProtocol ||
+                reason == ExpConnectFail::ReplyInvalidRep;
+            // Normal mode summarizes target failures only: do not even build
+            // the full detail string when no log will emit it.
+            if (g_flow_log.load()) {
+                log(DialFailDetail(flow_id, err, dial_ms, tm, local_ip, dstw));
+            } else if (!target_failure) {
+                WarnLogLazy(log, [&] {
+                    return DialFailDetail(flow_id, err, dial_ms, tm, local_ip, dstw);
+                }, WarnCat::kConnect);
+            }
         }
         // ProxyBridge reset_close: fail FAST so the app reconnects instead of
         // waiting out its own 5 s timeout.
@@ -1638,21 +1831,47 @@ void TcpWorker(std::shared_ptr<TcpSession> s, NatEntry entry,
     // session publish afterwards (it would start a second Pump pair against
     // an already-closed client leg). Re-check under the single finalize path.
     if (!running->load()) {
-        closesocket(r);
+        if (mux_flow) mux_flow->Release();
+        else closesocket(r);
         stats->dial_cancel.fetch_add(1);  // the dial succeeded; Stop cancelled it
         s->want_reset.store(true);
         SessionFinalize(s, reg, stats, budget);
         return;
     }
-    s->remote.store(r);
+    bool published = false;
+    if (mux_flow) {
+        SOCKET app_side = INVALID_SOCKET, mux_side = INVALID_SOCKET;
+        if (!MakeLoopbackPair(&app_side, &mux_side)) {
+            mux_flow->Release();
+            reason = ExpConnectFail::Io;
+            stats->socks_fail.fetch_add(1);
+            CountDialFailure(*stats, reason);
+            s->want_reset.store(true);
+            SessionFinalize(s, reg, stats, budget);
+            return;
+        }
+        published = s->PublishRemote(app_side, running->load());
+        if (published)
+            std::thread(MuxTcpBridge, mux_flow, mux_side, flow_id).detach();
+        else { mux_flow->Release(); closesocket(app_side); closesocket(mux_side); }
+    } else {
+        published = s->PublishRemote(r, running->load());
+        if (!published) closesocket(r);
+    }
+    if (!published) {
+        stats->dial_cancel.fetch_add(1);
+        s->want_reset.store(true);
+        SessionFinalize(s, reg, stats, budget);
+        return;
+    }
     stats->socks_ok.fetch_add(1);
-    {
+    if (g_flow_log.load()) {
         stats->AddDial(dial_ms);
     }
     // ProxyBridge pb_relay.c:640-649, 704-718 / Tqk NoDelay: disable Nagle,
     // enlarge buffers, CLEAR the control-plane timeouts, enable keep-alive.
     ConfigureRelaySocket(s->client.load(), true);
-    ConfigureRelaySocket(r, true);
+    if (!mux_flow) ConfigureRelaySocket(r, true);
     if (g_flow_log.load())
         log(L"[exp] #" + std::to_wstring(flow_id) + L" phone connected -> " +
             dstw + L" (CONNECT " + std::to_wstring(dial_ms) + L"ms)");
@@ -1680,7 +1899,8 @@ void TcpWorker(std::shared_ptr<TcpSession> s, NatEntry entry,
 // phone took to answer (3-5s on a loaded ProxyServer), and the whole engine
 // looked dead. Now MainLoop only does lookup / enqueue / count; a worker
 // performs the handshake and flushes the bounded queue afterwards.
-enum UdpState { kUdpInit = 0, kUdpReady = 1, kUdpFailed = 2 };
+enum UdpState { kUdpInit = 0, kUdpReady = 1, kUdpFailed = 2,
+                kUdpFlushing = 3 };
 
 struct UdpPending {
     uint32_t dst_ip = 0;    // network order
@@ -1708,6 +1928,9 @@ struct UdpSession {
     // source endpoint the application socket will accept.
     std::atomic<uint32_t> last_dst_ip{0};
     std::atomic<uint32_t> last_dst_port_net{0};
+    // v0.6.6: when the mux backend is active this datagram belongs to a
+    // logical context on the single authenticated session, not an ASSOCIATE.
+    uint64_t mux_ctx = 0;
     // first datagrams captured while the handshake is in flight (bounded)
     std::mutex q_mtx;
     std::vector<UdpPending> pending;
@@ -1723,6 +1946,33 @@ UdpRecvDecision ClassifyUdpRecv(int n) {
     if (n == -1) return UdpRecvDecision::kExit;
     if (n <= 0) return UdpRecvDecision::kSkip;
     return UdpRecvDecision::kForward;
+}
+
+// Shared tail of the two UDP send paths (queued flush after READY and the
+// direct send): relay one datagram, then on success record the last
+// destination endpoint and count it. On failure only udp_drop moves; the
+// endpoint is intentionally left untouched.
+static bool UdpSendAndUpdate(const std::shared_ptr<UdpSession>& sess,
+                             const std::shared_ptr<EngineStats>& stats,
+                             uint32_t dst_ip, uint16_t dst_port_net,
+                             const uint8_t* data, int len) {
+    bool sent = false;
+    if (mux::g_mux_active.load() && sess->mux_ctx != 0 &&
+        mux::g_mux_session) {
+        sent = mux::g_mux_session->SendUdp(sess->mux_ctx, dst_ip,
+                                           dst_port_net, data,
+                                           static_cast<size_t>(len));
+    } else {
+        sent = ExpSocks5UdpSend(sess->assoc, dst_ip, dst_port_net, data, len);
+    }
+    if (!sent) {
+        stats->udp_drop.fetch_add(1);
+        return false;
+    }
+    sess->last_dst_ip.store(dst_ip);
+    sess->last_dst_port_net.store(dst_port_net);
+    stats->udp_sent.fetch_add(1);
+    return true;
 }
 
 // Queue one datagram into a session's bounded pending queue (8 packets).
@@ -1749,6 +1999,46 @@ void UdpRecvThread(HANDLE divert, WD wd, std::shared_ptr<UdpSession> sess,
                    std::function<void(const std::wstring&)> log,
                    std::atomic<bool>* alive) {
     uint8_t payload[65535];
+    // v0.6.6: mux datagrams arrive on the session read thread and are queued
+    // per context. The injection path is identical: rebuild as if the packet
+    // came from the real target and let the app socket accept it.
+    if (mux::g_mux_active.load() && sess->mux_ctx != 0 &&
+        mux::g_mux_session) {
+        auto ctx = mux::g_mux_session->UdpContext(sess->mux_ctx);
+        while (ctx && alive && alive->load()) {
+            std::vector<uint8_t> wire;
+            {
+                std::unique_lock<std::mutex> lk(ctx->mtx);
+                if (!ctx->cv.wait_for(lk, std::chrono::milliseconds(1000),
+                                      [&] { return !ctx->inbound.empty() ||
+                                                   ctx->closed; })) continue;
+                if (ctx->closed) break;
+                wire = std::move(ctx->inbound.front());
+                ctx->inbound.pop_front();
+            }
+            uint64_t cid = 0;
+            uint32_t sip = 0;
+            uint16_t sport = 0;
+            std::vector<uint8_t> body;
+            if (!mux::ReadDatagram(wire.data(), wire.size(), &cid, &sip,
+                                   &sport, &body) || body.empty()) {
+                stats->udp_reply_bad.fetch_add(1);
+                continue;
+            }
+            if (sip == 0) sip = sess->last_dst_ip.load();
+            if (sport == 0)
+                sport = static_cast<uint16_t>(sess->last_dst_port_net.load());
+            if (InjectUdpReply(divert, wd, sip, sport, sess->app_ip,
+                               sess->app_port, body.data(), body.size(),
+                               sess->if_idx, sess->sub_if_idx, stats, log,
+                               L"UDP reply (mux)"))
+                stats->udp_reply.fetch_add(1);
+            else
+                stats->udp_inject_fail.fetch_add(1);
+        }
+        udp_budget->fetch_sub(1);
+        return;
+    }
     // SO_RCVTIMEO once per recv session (a rebuild creates a fresh socket):
     // re-issuing the setsockopt on every recv iteration was pure syscall
     // overhead on the hot path.
@@ -1792,8 +2082,8 @@ void UdpRecvThread(HANDLE divert, WD wd, std::shared_ptr<UdpSession> sess,
                            sess->app_port, payload, (size_t)n,
                            sess->if_idx, sess->sub_if_idx, stats, log,
                            L"UDP reply")) {
+            // One successful injection == one reply. No second counter.
             stats->udp_reply.fetch_add(1);
-            stats->udp_inject_ok.fetch_add(1);
         } else {
             stats->udp_inject_fail.fetch_add(1);
         }
@@ -1830,14 +2120,32 @@ void UdpAssociateWorker(std::shared_ptr<UdpSession> sess, std::string phone8,
                         std::atomic<bool>* stop) {
     auto t0 = std::chrono::steady_clock::now();
     std::string err;
-    bool ok = ExpSocks5UdpAssociate(phone8, phone_port, auth, &sess->assoc,
+    bool ok = false;
+    if (mux::g_mux_active.load() && mux::g_mux_session) {
+        uint64_t ctx = 0;
+        ok = mux::g_mux_session->OpenUdp(&ctx, &err);
+        if (ok) sess->mux_ctx = ctx;
+    } else {
+        ok = ExpSocks5UdpAssociate(phone8, phone_port, auth, &sess->assoc,
                                    &err);
+    }
     int ms = static_cast<int>(std::chrono::duration_cast<
         std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
         .count());
-    if (!ok || (stop && !stop->load())) {
-        if (ok) ExpSocks5UdpClose(&sess->assoc);
+    const bool cancelled = (stop && !stop->load());
+    if (!ok || cancelled) {
+        if (ok && sess->mux_ctx && mux::g_mux_session)
+            mux::g_mux_session->CloseUdp(sess->mux_ctx);
+        else if (ok) ExpSocks5UdpClose(&sess->assoc);
+        sess->mux_ctx = 0;
         sess->state.store(kUdpFailed);
+        udp_budget->fetch_sub(1);  // release the submit-time slot
+        if (cancelled) {
+            // Normal Stop is not a failed association: one cancel, no retry,
+            // no demand for a UDP drop that never happened.
+            stats->udp_cancel.fetch_add(1);
+            return;
+        }
         int f = sess->fails.fetch_add(1) + 1;
         int backoff_ms = (f < 4 ? 3000 : 15000);
         sess->retry_at_ms.store(
@@ -1845,8 +2153,6 @@ void UdpAssociateWorker(std::shared_ptr<UdpSession> sess, std::string phone8,
                 std::chrono::steady_clock::now().time_since_epoch()).count() +
             backoff_ms);
         stats->udp_assoc_fail.fetch_add(1);
-        // Rate-limit: first 3 failures, then every 20th — otherwise a phone
-        // without UDP support would flood the UI once per datagram.
         if (f <= 3 || f % 20 == 0) {
             WarnLog(log, L"[exp] UDP ASSOCIATE failed #" + std::to_wstring(f) + L" (" +
                 FromUtf8(err) + L", " + std::to_wstring(ms) +
@@ -1854,7 +2160,6 @@ void UdpAssociateWorker(std::shared_ptr<UdpSession> sess, std::string phone8,
                 std::to_wstring(backoff_ms) + L"ms, retrying");
         }
         stats->udp_drop.fetch_add(1);
-        udp_budget->fetch_sub(1);  // release the submit-time slot
         return;
     }
     stats->udp_assoc_ok.fetch_add(1);
@@ -1864,7 +2169,9 @@ void UdpAssociateWorker(std::shared_ptr<UdpSession> sess, std::string phone8,
     std::vector<UdpPending> q;
     {
         std::lock_guard<std::mutex> plk(sess->q_mtx);
-        sess->state.store(kUdpReady);
+        // FLUSHING keeps the capture thread enqueueing until the same owner
+        // has drained the pre-READY queue; no new packet can overtake it.
+        sess->state.store(kUdpFlushing);
         q.swap(sess->pending);
     }
     // Same-owner ordering: the handshake worker flushes the queued datagrams
@@ -1872,15 +2179,16 @@ void UdpAssociateWorker(std::shared_ptr<UdpSession> sess, std::string phone8,
     // direct sends, and the recv thread cannot close the assoc mid-flush.
     int flushed = 0;
     for (auto& p : q) {
-        if (ExpSocks5UdpSend(sess->assoc, p.dst_ip, p.dst_port, p.data.data(),
+        if (UdpSendAndUpdate(sess, stats, p.dst_ip, p.dst_port,
+                             p.data.data(),
                              static_cast<int>(p.data.size()))) {
-            sess->last_dst_ip.store(p.dst_ip);
-            sess->last_dst_port_net.store(p.dst_port);
-            stats->udp_sent.fetch_add(1);
             ++flushed;
-        } else {
-            stats->udp_drop.fetch_add(1);
         }
+    }
+    {
+        std::lock_guard<std::mutex> plk(sess->q_mtx);
+        if (sess->state.load() == kUdpFlushing)
+            sess->state.store(kUdpReady);
     }
     // The submit-time slot transfers to the recv thread, which releases it
     // exactly once on exit — no re-acquire here.
@@ -2087,6 +2395,8 @@ struct ExpEngine::Impl {
     // writes strikes; the atomic flag makes the teardown decision one-shot.
     std::atomic<int> liveness_strikes{0};
     std::atomic<bool> phone_lost_reported{false};
+    // UPSTREAM probe failure: phone LAN+auth alive, egress degraded only.
+    std::atomic<bool> liveness_upstream_degraded{false};
 
     void MainLoop();
     void AcceptLoop();
@@ -2302,35 +2612,44 @@ void ExpEngine::Impl::ExpireLoop() {
         if (ticks % g_stats_interval_s.load() == 0) {
             AuditTcpTakeover();   // independent, OS-table-based proof
             const wchar_t* st = StateName(state.load());
-            // Handshake latency distribution: if p95 is in seconds the
-            // bottleneck is the phone SOCKS5 server, not the local relay.
-            int p50 = 0, p95 = 0, cmax = 0;
-            {
-                std::vector<int> v = stats->CopyDial();
-                if (!v.empty()) {
-                    std::sort(v.begin(), v.end());
-                    p50 = v[v.size() / 2];
-                    p95 = v[(v.size() * 95) / 100];
-                    cmax = v.back();
-                }
-            }
             // One prefix for both log modes; detailed mode only appends fields.
-            const uint64_t upstream_fail =
-                stats->fail_upstream_timeout.load() +
-                stats->fail_upstream_refused.load() +
-                stats->fail_upstream_unreachable.load() +
-                stats->fail_upstream_general.load();
+            // v0.6.3: a target verdict is not a reply/protocol error.
+            // `upstream_fail` survives only in detailed mode for reconcil-
+            // iation with older logs; it is not a link-health verdict.
+            // v0.6.4: load every leaf ONCE, derive all totals locally. No
+            // mixed counters inside a single stats line; no duplicate store.
+            const uint64_t up_timeout = stats->fail_upstream_timeout.load();
+            const uint64_t up_refused = stats->fail_upstream_refused.load();
+            const uint64_t up_unreach = stats->fail_upstream_unreachable.load();
+            const uint64_t reply_unknown = stats->fail_reply_unknown.load();
+            const uint64_t reply_protocol = stats->fail_reply_protocol.load();
+            const uint64_t reply_invalid = stats->fail_reply_invalid.load();
+            const uint64_t proxy_auth = stats->fail_auth.load();
+            const uint64_t proxy_timeout = stats->fail_timeout.load();
+            const uint64_t proxy_eof = stats->fail_eof.load();
+            const uint64_t proxy_protocol = stats->fail_protocol.load();
+            const uint64_t proxy_io = stats->fail_io.load();
+            const uint64_t proxy_dial = stats->fail_dial.load();
+            const uint64_t proxy_internal = stats->fail_internal.load();
+            const uint64_t target_fail = up_timeout + up_refused + up_unreach;
+            const uint64_t reply_other =
+                reply_unknown + reply_protocol + reply_invalid;
+            const uint64_t upstream_fail = target_fail + reply_other;  // derived
+            const uint64_t proxy_admission = stats->fail_admission.load();
+            const uint64_t proxy_ack = stats->fail_ack_timeout.load();
             const uint64_t proxy_error =
-                stats->fail_auth.load() + stats->fail_timeout.load() +
-                stats->fail_eof.load() + stats->fail_protocol.load() +
-                stats->fail_io.load() + stats->fail_rejected.load();
+                proxy_auth + proxy_timeout + proxy_eof + proxy_protocol +
+                proxy_io + proxy_dial + proxy_internal +
+                proxy_admission + proxy_ack;
             std::wstring line = L"[exp] stats[" + std::wstring(st) +
                 L"]: TCP slots=" + std::to_wstring(tcp_budget.load()) +
                 L" | connected=" + std::to_wstring(stats->socks_ok.load()) +
-                L" | upstream_fail=" + std::to_wstring(upstream_fail) +
+                L" | target_fail=" + std::to_wstring(target_fail) +
+                L" | reply_other=" + std::to_wstring(reply_other) +
                 L" | cancelled=" + std::to_wstring(stats->dial_cancel.load()) +
                 L" | proxy_error=" + std::to_wstring(proxy_error) +
-                L" | admission_reject=" + std::to_wstring(stats->dial_reject.load()) +
+                L" | admission_reject=" +
+                std::to_wstring(stats->dial_reject.load() + proxy_admission) +
                 L" | DNS ok=" + std::to_wstring(stats->dns_ok.load()) +
                 L" fail=" + std::to_wstring(stats->dns_fail.load());
             if (!g_flow_log.load()) {
@@ -2343,18 +2662,39 @@ void ExpEngine::Impl::ExpireLoop() {
                 log(AppendFields(std::move(line), *stats, kBrief,
                                  std::size(kBrief)));
             } else {
-                line += L" | reasons: up-timeout=" +
-                    std::to_wstring(stats->fail_upstream_timeout.load()) +
-                    L" up-refused=" + std::to_wstring(stats->fail_upstream_refused.load()) +
-                    L" up-unreachable=" + std::to_wstring(stats->fail_upstream_unreachable.load()) +
-                    L" up-other=" + std::to_wstring(stats->fail_upstream_general.load()) +
-                    L" auth=" + std::to_wstring(stats->fail_auth.load()) +
-                    L" timeout=" + std::to_wstring(stats->fail_timeout.load()) +
-                    L" eof=" + std::to_wstring(stats->fail_eof.load()) +
-                    L" protocol=" + std::to_wstring(stats->fail_protocol.load()) +
-                    L" io=" + std::to_wstring(stats->fail_io.load()) +
+                // Handshake percentiles are detailed-only: do not copy/sort
+                // the 512-sample window on every normal stats tick.
+                int p50 = 0, p95 = 0, cmax = 0;
+                {
+                    std::vector<int> v = stats->CopyDial();
+                    if (!v.empty()) {
+                        std::sort(v.begin(), v.end());
+                        p50 = v[v.size() / 2];
+                        p95 = v[(v.size() * 95) / 100];
+                        cmax = v.back();
+                    }
+                }
+                line += L" | reasons: up-timeout=" + std::to_wstring(up_timeout) +
+                    L" up-refused=" + std::to_wstring(up_refused) +
+                    L" up-unreachable=" + std::to_wstring(up_unreach) +
+                    L" reply-other=" + std::to_wstring(reply_other) +
+                    L" reply-unknown=" + std::to_wstring(reply_unknown) +
+                    L" reply-protocol=" + std::to_wstring(reply_protocol) +
+                    L" reply-invalid=" + std::to_wstring(reply_invalid) +
+                    L" auth=" + std::to_wstring(proxy_auth) +
+                    L" mux-admission=" + std::to_wstring(proxy_admission) +
+                    L" mux-ack-timeout=" + std::to_wstring(proxy_ack) +
+                    L" timeout=" + std::to_wstring(proxy_timeout) +
+                    L" eof=" + std::to_wstring(proxy_eof) +
+                    L" protocol=" + std::to_wstring(proxy_protocol) +
+                    L" io=" + std::to_wstring(proxy_io) +
+                    L" dial=" + std::to_wstring(proxy_dial) +
+                    L" internal=" + std::to_wstring(proxy_internal) +
                     L" | dial p50=" + std::to_wstring(p50) +
-                    L"ms p95=" + std::to_wstring(p95) + L"ms";
+                    L"ms p95=" + std::to_wstring(p95) +
+                    L"ms | legacy upstream_fail=" +
+                    std::to_wstring(upstream_fail) +
+                    L" socks-fail=" + std::to_wstring(stats->socks_fail.load());
                 static const StatField kV1[] = {
                     {L" | captured ", &EngineStats::recv_ok},
                     {L" recv-err ", &EngineStats::recv_err},
@@ -2366,11 +2706,12 @@ void ExpEngine::Impl::ExpireLoop() {
                     {L" replies ", &EngineStats::udp_reply},
                     {L" dropped ", &EngineStats::udp_drop},
                     {L" malformed-skip ", &EngineStats::udp_reply_bad},
-                    {L" session rebuilt ", &EngineStats::udp_assoc_dead},
+                    {L" ctrl dead ", &EngineStats::udp_assoc_dead},
                     {L" | UDP443 proxied ", &EngineStats::udp443_seen},
                     {L" | NAT collision ", &EngineStats::nat_collision},
                     {L" | DNS pool reuse fail ", &EngineStats::dns_pool_reuse_fail},
-                    {L" redial ok ", &EngineStats::dns_pool_redial_ok},
+                    {L" redial connected ", &EngineStats::dns_pool_redial_connected},
+                    {L" redial query ok ", &EngineStats::dns_pool_redial_query_ok},
                     {L" cache hit ", &EngineStats::dns_cache_hit},
                     {L" admit-reject ", &EngineStats::dns_admit_reject},
                     {L" | DNS upstream unreachable ", &EngineStats::dns_up_connect_fail},
@@ -2383,8 +2724,7 @@ void ExpEngine::Impl::ExpireLoop() {
                     {L" proxied ", &EngineStats::udp_proxy},
                 };
                 static const StatField kV2[] = {
-                    {L" | UDP inject ", &EngineStats::udp_inject_ok},
-                    {L"/fail ", &EngineStats::udp_inject_fail},
+                    {L" | UDP inject fail ", &EngineStats::udp_inject_fail},
                     {L" | SYN reset ", &EngineStats::nat_syn_reset},
                     {L" SYN retransmit ", &EngineStats::nat_syn_retransmit},
                     {L" FIN/RST retired ", &EngineStats::nat_fin_retire},
@@ -2429,18 +2769,38 @@ void ExpEngine::Impl::LivenessLoop() {
     for (int i = 0; i < 20 && running.load(); ++i) Sleep(100);
     while (running.load()) {
         std::string perr;
+        LivenessStage stage = LivenessStage::Ok;
         bool ok = ExpSocks5Liveness(phone8,
                                     static_cast<uint16_t>(phone_port_h), auth,
-                                    &perr);
+                                    &perr, &stage);
         if (ok) {
             if (liveness_strikes.exchange(0) > 0)
                 log(L"[exp] phone liveness RECOVERED (probe ok)");
+            if (liveness_upstream_degraded.exchange(false))
+                log(L"[exp] upstream degraded CLEARED (egress probe ok)");
+        } else if (stage == LivenessStage::Upstream) {
+            // Phone is reachable and authenticates fine on the LAN; only the
+            // public-resolver CONNECT failed. That is an upstream degradation
+            // (weak cellular, target outage), NOT phone loss — never count it
+            // as a strike (report section 7.2). Rate-limited one-shot log.
+            // LAN+auth both passed, so earlier LAN strikes were a
+            // transient, not a persistent loss: clear them (report 06:
+            // "LAN+auth success clears the LAN strike count").
+            if (liveness_strikes.exchange(0) > 0)
+                log(L"[exp] phone liveness RECOVERED (LAN+auth ok)");
+            if (liveness_upstream_degraded.exchange(true) == false)
+                log(L"[exp] phone alive (LAN+auth ok) - upstream degraded: " +
+                    FromUtf8(perr));
         } else {
+            // Lan or Auth: the phone link itself failed. Both count as
+            // strikes; the log names the stage so triage is direct.
             int strikes = liveness_strikes.fetch_add(1) + 1;
+            const wchar_t* stage_tag =
+                (stage == LivenessStage::Auth) ? L"AUTH_FAIL" : L"LAN_DIAL_FAIL";
             log(L"[exp] phone liveness probe failed " +
                 std::to_wstring(strikes) + L"/" +
-                std::to_wstring(policy.probe_strikes) + L": " +
-                FromUtf8(perr));
+                std::to_wstring(policy.probe_strikes) +
+                L" [" + stage_tag + L"]: " + FromUtf8(perr));
             if (strikes >= policy.probe_strikes &&
                 !phone_lost_reported.exchange(true)) {
                 // Tear down from inside the engine. Stop() (called later by
@@ -2746,7 +3106,6 @@ void ExpEngine::Impl::MainLoop() {
             {
                 std::lock_guard<std::mutex> lk(nat_mtx);
                 auto it = nat.find(key);
-                bool syn_retransmit = false;
                 if (syn && it != nat.end()) {
                     // mapping on EVERY fresh SYN. A TCP SYN RETRANSMIT also
                     // satisfies "syn && !ack", so a retransmission could
@@ -2764,7 +3123,6 @@ void ExpEngine::Impl::MainLoop() {
                     if (it->second.isn == isn && !it->second.retired) {
                         stats->nat_syn_retransmit.fetch_add(1);
                         it->second.last = nat_now;
-                        syn_retransmit = true;
                     } else {
                         nat.erase(it);
                         stats->nat_syn_reset.fetch_add(1);
@@ -2939,16 +3297,11 @@ void ExpEngine::Impl::MainLoop() {
                             auth, log, stats, &udp_budget, divert, wd, &running)
                     .detach();
             } else if (send_now) {
-                if (ExpSocks5UdpSend(sess->assoc, dst_ip, dport,
-                                     static_cast<const uint8_t*>(data),
-                                     static_cast<int>(dlen))) {
-                    sess->last_dst_ip.store(dst_ip);
-                    sess->last_dst_port_net.store(dport);
-                    stats->udp_sent.fetch_add(1);
-                } else {
-                    stats->udp_drop.fetch_add(1);
-                    // never reinject: fail-closed, the relay is the only path
-                }
+                // UdpSendAndUpdate fails closed: never reinject, the relay
+                // is the only path.
+                UdpSendAndUpdate(sess, stats, dst_ip, dport,
+                                 static_cast<const uint8_t*>(data),
+                                 static_cast<int>(dlen));
             }
             // captured packet is NOT reinjected outbound — it travels via
             // the SOCKS5 relay now
@@ -3015,6 +3368,32 @@ bool ExpEngine::Start(const ExpConfig& cfg, std::wstring* error) {
     I->phone_port_h = static_cast<uint16_t>(cfg.phone_port);
     I->auth.user = ToUtf8(cfg.socks_user);
     I->auth.pass = ToUtf8(cfg.socks_pass);
+    mux::g_mux_active.store(false);
+    mux::g_mux_session.reset();
+    if (I->policy.transport_mode == mux::TransportMode::Mux) {
+        mux::MuxClientConfig mc;
+        mc.host = I->phone8;
+        mc.port = static_cast<uint16_t>(I->policy.mux_port);
+        mc.user = I->auth.user;
+        mc.pass = I->auth.pass;
+        auto session = std::make_shared<mux::MuxSessionNet>(mc);
+        std::string mux_err;
+        I->status(L"Authenticating LH-Mux session...");
+        if (!session->Start(&mux_err)) {
+            if (error) *error = L"LH-Mux handshake failed: " + FromUtf8(mux_err);
+            return false;
+        }
+        mux::g_mux_session = std::move(session);
+        mux::g_mux_active.store(true);
+        I->log(L"[exp] TRANSPORT requested=mux active=mux session=1 " +
+               cfg.phone_ip + L":" + std::to_wstring(I->policy.mux_port) +
+               L" (TCP streams + DNS streams + UDP datagrams)");
+    } else {
+        I->log(L"[exp] TRANSPORT requested=" +
+               std::wstring(FromUtf8(mux::TransportModeText(
+                   I->policy.transport_mode))) +
+               L" active=legacy (one session; no Mux listener negotiated)");
+    }
     if (I->phone8.empty() || cfg.phone_port <= 0) {
         if (error) *error = L"invalid phone IP/port";
         return false;
@@ -3023,12 +3402,25 @@ bool ExpEngine::Start(const ExpConfig& cfg, std::wstring* error) {
     I->status(L"Loading WinDivert...");
     if (!LoadWinDivert(&I->wd, error)) return false;
 
-    // --- SOCKS5 precheck: fail fast with a specific message ---
+    // v0.6.4: precheck and G0 share ONE dial + auth. Local owner closes the
+    // socket on every early return; it is released to the DNS pool only after
+    // capture is live. No authenticated socket is cached across sessions.
+    struct SocketOwner {
+        SOCKET s = INVALID_SOCKET;
+        ~SocketOwner() { if (s != INVALID_SOCKET) closesocket(s); }
+        SOCKET release() { SOCKET out = s; s = INVALID_SOCKET; return out; }
+    };
+    const uint32_t g0_dns_ip = IpToNet(dns::kDefaultResolver);
+    const uint16_t g0_dns_port = htons(53);
+    SocketOwner g0;
+
     I->status(L"Checking phone SOCKS5 auth...");
     std::string perr;
-    if (!ExpSocks5Precheck(I->phone8,
-                           static_cast<uint16_t>(cfg.phone_port), I->auth,
-                           &perr)) {
+    int g0_tcp_ms = 0, g0_auth_ms = 0;
+    g0.s = ExpSocks5DialAndAuth(I->phone8,
+                                static_cast<uint16_t>(cfg.phone_port), I->auth,
+                                &perr, &g0_tcp_ms, &g0_auth_ms);
+    if (g0.s == INVALID_SOCKET) {
         if (error) *error = L"phone SOCKS5 preflight failed: " + FromUtf8(perr);
         return false;
     }
@@ -3040,24 +3432,20 @@ bool ExpEngine::Start(const ExpConfig& cfg, std::wstring* error) {
     {
         auto t0 = std::chrono::steady_clock::now();
         std::string gerr;
-        uint32_t dns_ip = IpToNet(dns::kDefaultResolver);
-        SOCKET g = ExpSocks5TcpConnect(
-            I->phone8, static_cast<uint16_t>(cfg.phone_port), I->auth,
-            dns_ip, htons(53), &gerr);
-        if (g == INVALID_SOCKET) {
+        if (!ExpSocks5ConnectAuthed(g0.s, g0_dns_ip, g0_dns_port, &gerr)) {
             if (error)
                 *error = L"G0 egress check FAILED: phone cannot reach public net via SOCKS5 (" +
                          FromUtf8(gerr) +
                          L") Verify phone data/uplink before starting the transparent proxy.";
-            return false;
+            return false;  // owner closes the authenticated socket
         }
-        closesocket(g);
         int ms = static_cast<int>(std::chrono::duration_cast<
             std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
             .count());
         I->log(L"[exp] G0 egress check passed (CONNECT " +
                std::wstring(dns::kDefaultResolver, dns::kDefaultResolver + 9) +
                L":53, " + std::to_wstring(ms) +
+               L"ms; dial " + std::to_wstring(g0_tcp_ms + g0_auth_ms) +
                L"ms) - phone can reach public net");
     }
 
@@ -3159,6 +3547,13 @@ bool ExpEngine::Start(const ExpConfig& cfg, std::wstring* error) {
     I->divert = h;
     I->running.store(true);
     I->state.store(Impl::kRunning);
+    // The G0 connection is healthy and targets the default resolver: hand it
+    // to THIS generation's DNS pool now that capture is live. Any earlier
+    // failure path closed it through SocketOwner; later failures are not
+    // possible before the workers are published.
+    DnsPoolReturn(g_app_dns_pool.links, g_app_dns_pool.mtx, g_app_dns_pool.cap,
+                  g0.release(), g0_dns_ip, g0_dns_port);
+    I->log(L"[exp] DNS pool seeded with G0 connection (0 extra handshake)");
     I->log(L"[exp] ENGINE_START phone=" + cfg.phone_ip + L":" +
            std::to_wstring(cfg.phone_port) + L" local reflector port=" +
            std::to_wstring(I->local_port) + L" state=STARTING->RUNNING");
@@ -3177,8 +3572,11 @@ bool ExpEngine::Start(const ExpConfig& cfg, std::wstring* error) {
     }
 
     I->log(L"[exp] ENGINE_RUNNING data plane up: WinDivert capture -> local reflection:" +
-           std::to_wstring(I->local_port) + L" -> SOCKS5 " + cfg.phone_ip +
-           L":" + std::to_wstring(cfg.phone_port) + L"(TCP+UDP)");
+           std::to_wstring(I->local_port) + L" -> " +
+           (mux::g_mux_active.load() ? std::wstring(L"LH-Mux/1 session") :
+                                       std::wstring(L"SOCKS5 " + cfg.phone_ip +
+                                                    L":" + std::to_wstring(cfg.phone_port))) +
+           L" (TCP+DNS+UDP)");
     I->status(L"connected (transparent proxy running, no virtual adapter)");
     return true;
 }
@@ -3191,6 +3589,10 @@ void ExpEngine::Stop() {
     I->running.exchange(false);
     I->state.store(Impl::kStopped);
     I->status(L"disconnecting...");
+    // Mux owns one physical session: closing it wakes every TCP/DNS/UDP
+    // waiter before the per-generation budget drain begins.
+    mux::g_mux_active.store(false);
+    if (mux::g_mux_session) { mux::g_mux_session->Stop(); mux::g_mux_session.reset(); }
     if (I->divert != INVALID_HANDLE_VALUE) {
         I->wd.close(I->divert);
         I->divert = INVALID_HANDLE_VALUE;

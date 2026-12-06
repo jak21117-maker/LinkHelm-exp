@@ -1,24 +1,24 @@
 # LinkHelm-exp
 
-**v0.6.0 — unified DNS scheduling, efficient shared execution, and clear connection statistics**
+**v0.6.7 — working three-channel Mux data plane, 10× smaller APK, leaner source**
 
-> ### What's new from v0.5.0 to v0.6.0
-> - **Unified DNS scheduling** — one shared DNS entry point on each side for query building, reply matching and probing; the UI, watchdog and phone host service call it directly. Unsigned transaction IDs and a correct opcode mask are used for validation, and one diagnostic pass reuses a single SOCKS5 UDP association.
-> - **Runtime efficiency** — a shared child-process runner with bounded output draining and a timeout; table-driven stats; cached UI controls and fonts; no whole-map metrics copy on the phone reject path. Each handshake stage is bounded by one monotonic deadline.
-> - **Clearer statistics and logs** — target-side failures (upstream timeout / refused / unreachable) are separated from proxy-link errors; a cancelled dial is not counted as a failure; default logs show a concise periodic summary with per-flow reasons in the detailed log.
-> - **Android** — versionName v0.6.0, versionCode 91; same SOCKS5 Host data plane and signing identity as the mainline app.
+> ### What's new from v0.6.0 to v0.6.7
+> - **LH-Mux/1 three-channel data plane** — one authenticated PC→phone session carries TCP streams, DNS transactions and UDP contexts; the wire format is locked by golden vectors asserted on both platforms (C++ tests and real compiled Kotlin classes). Opt-in via `TransportMode=mux`; the proven SOCKS5 path stays the default.
+> - **Reliability fixes** — session lifecycle hardened (no more fixed-timeout sleeps, reader deadlocks or leaked dials), endpoint codec made canonical on both platforms, DNS queries fixed and error-reported instead of hanging, TCP half-close preserved.
+> - **10× smaller APK** — R8 + resource shrinking, removed unused dependencies, optimized assets: 13.7 MiB → ~1.5 MiB.
+> - **Leaner package and source** — one unified `LinkHelmProbe.exe` diagnostics tool inside the runtime package, zero test EXEs, dead code removed, explicit release allowlist.
 >
 > Full details in [RELEASE_NOTES.md](RELEASE_NOTES.md).
 
 **Baseline: v0.5.0 — experimental branch: transparent proxying without a virtual adapter (WinDivert + SOCKS5), rebuilt from the LinkHelm 1.1.3 baseline**
 
-This repository is an independent experimental branch of LinkHelm. The source baseline is **v1.1.3** (`backup_v1.1.3/`: UI polish, reconnect governance, ICS, and file transfer are kept as-is); Wintun+lwIP and the store booster are removed, and the data plane is replaced with WinDivert+SOCKS5 (relay layer aligned with the ProxyBridge architecture).
+This repository is an independent experimental branch of LinkHelm. The code descends from the LinkHelm 1.1.3 desktop app (UI polish, reconnect governance, ICS and file transfer are retained); Wintun+lwIP and the store booster were removed, and the data plane was replaced with WinDivert+SOCKS5 aligned with the ProxyBridge architecture.
 
 This is an independent experimental branch of the LinkHelm v1.1.x C++ desktop client (separate from the mainline stable repo). Goal: **no TUN/virtual adapter, no modification of the system default route** — let Windows native apps transparently reach the internet through the phone (SOCKS5 Host on the Wi-Fi Direct link), and keep the **real Wi-Fi adapter showing "Internet connected"** (NCSI probing travels the same capture path; no registry hijacking).
 
 ## Differences from the mainline (LinkHelm 1.1.3)
 
-| Item | Mainline LinkHelm 1.1.3 | LinkHelm-exp v0.6.0 |
+| Item | Mainline LinkHelm 1.1.3 | LinkHelm-exp v0.6.7 |
 |---|---|---|
 | Data plane | Wintun (TUN) → hev-socks5-tunnel (lwIP) → SOCKS5 | WinDivert intercept → local TCP reflection bridge / SOCKS5 UDP ASSOCIATE → SOCKS5 |
 | Virtual adapter | LinkHelm-IwIP (lwIP adapter) | **None** |
@@ -65,7 +65,7 @@ cmake -S . -B build -G "MinGW Makefiles" ^
 cmake --build build --parallel
 ```
 
-Output `build/LinkHelmExp.exe` (statically linked libgcc/libstdc++/winpthread, no runtime DLL dependency). WinDivert is loaded via `LoadLibrary`, no import library needed.
+Output `build/LinkHelmExp.exe` (statically linked libgcc/libstdc++/winpthread, no runtime DLL dependency). WinDivert is loaded via `LoadLibrary`, no import library needed. Tests and diagnostics are opt-in: `-DLH_BUILD_TESTS=ON` / `-DLH_BUILD_DIAGNOSTICS=ON`; the release staging uses an explicit allowlist and never copies `build/*.exe`.
 
 ## Deployment (dist/)
 
@@ -80,52 +80,109 @@ Running requires **Administrator rights** (to load WinDivert64.sys). Windows 10/
 
 ## Experimental boundaries (honest disclosure)
 
-- **The driver layer is not tested on this machine**: `WinDivertOpen` returns `err=5` (no admin) on the dev box. The package ships `tests/driver_probe.exe`: **run it as Administrator to decide in one shot** whether "real outbound packets can be captured" and "injected inbound UDP packets can be received by a normal socket" (the latter is the UDP return-loop). Without elevation it prints `SKIP / NOT PROVEN` explicitly — not a pass.
-- `tests/exp_selftest.cpp` keeps only 10 cross-real-socket end-to-end assertions; pure-function/self-proving assertions were removed per request. **Assertion count is not proof of internet access** — only `driver_probe.exe` judges the driver layer.
+- **The driver layer is not tested on this dev box**: `WinDivertOpen` returns `err=5` (no admin). Run `LinkHelmProbe.exe driver` as Administrator to decide whether real outbound packets can be captured and injected inbound UDP can be received. Without elevation it prints `SKIP / NOT PROVEN` — not a pass.
+- `tests/exp_selftest.cpp` and `tests/mux_test.cpp` are CI-only; no test binary is shipped in `win64.zip`. Assertion count is not proof of internet access.
 - IPv6 global unicast egress is **explicitly blocked and counted** (the phone SOCKS5 has no IPv6 capability); local link-local / multicast are passed. The DNS proxy returns NOERROR empty answer for AAAA.
 - UDP:443 / IPv6 / AAAA policies are controlled by the optional `exp_policy.ini`; **defaults are the field-proven stable values**; template in `exp_policy.ini.example`. Change one item at a time, keep logs.
 - NAT key collision (different local address/dest port reusing the same `{dst_ip, src_port}`) is **rejected for reuse and counted**; FIN/RST retires the mapping immediately (aligned with ProxyBridge conntrack), with a 15 s silent fallback reclamation.
 - IP fragmented packets (non-first fragment) cannot match the NAT table and are dropped per policy (rare under LAN MTU 1500).
-- Each TCP connection uses 2 pump threads; concurrency defaults to **adaptive AIMD** (init 8, halve on phone saturation, +1 after 16 consecutive successes, range 2–12); `ConnectConcurrency` can pin it for A/B experiments.
+- Each TCP connection uses 2 pump threads, bounded by the TCP session budget; the former `ConnectConcurrency` setting was documentation-only and has been removed.
 - Multi-device gateway (FORWARD+NAT) is a separate topic per the design doc and is not promised in this repo.
 
 ## Directory
 
 ```
 src/          PC sources (app_main / exp_engine / exp_socks5 / net_control / file_transfer / tray)
-tests/        selftest and probe tools
+tests/        CI self-tests only (never in win64.zip)
+tools/        LinkHelmProbe unified diagnostics source
 android/      phone-side SOCKS5 host (Kotlin)
 windivert/    WinDivert headers and runtime files
 engine/       linkhelm_ics.exe (ICS helper launched by app_main)
 ci/           debug keystore used for local signed builds
 ```
 
-## Field diagnosis: run `socks5_probe.exe` first (no admin needed)
+## Field diagnosis: one `LinkHelmProbe.exe`
 
-With the phone's LinkHelm Host unchanged and the PC on the Wi-Fi Direct network, run the bundled **read-only probe**:
-
-```
-tests\socks5_probe.exe 192.168.49.1 8080 <account> <password>
-```
-
-It changes no route / adapter / DNS / registry, loads no WinDivert driver, and only prints: whether auth and TCP CONNECT succeed, the `BND.ADDR/BND.PORT` returned by `UDP ASSOCIATE`, the actual UDP return source port and ATYP/FRAG, and the return code of the production `ExpSocks5UdpRecv`. Credentials are passed only on the command line — never printed, never logged.
-
-This output distinguishes three conditions at once: the phone not opening UDP relay (ASSOCIATE fails or no reply in 4 s), the phone's return port differing from `BND.PORT` (the relay accepts both forms), or a non-standard return ATYP/FRAG. This is exactly the unknown the architecture review kept flagging — "prove it with real measurements, do not assume the phone SOCKS5 is fully standard".
-
-## Field acceptance step 1: `driver_probe.exe` (needs admin)
+`LinkHelmProbe.exe` ships **inside the runtime win64 package** from v0.6.7.
+All CI test EXEs remain excluded from the runtime bundle.
 
 ```
-run as Administrator  tests\driver_probe.exe 192.168.49.1
+LinkHelmProbe.exe socks5   --phone 192.168.49.1 --auth-file creds.txt
+LinkHelmProbe.exe fast-ab  --phone 192.168.49.1 --rounds 20 --auth-file creds.txt
+LinkHelmProbe.exe health   --phone 192.168.49.1 --auth-file creds.txt
+LinkHelmProbe.exe driver   --phone 192.168.49.1     (Administrator only)
+LinkHelmProbe.exe all      --phone 192.168.49.1 --include-driver
 ```
 
-Using RFC 5737 documentation address `203.0.113.7` and a very narrow filter, it does three things:
-**A** verifies real outbound UDP packets are captured by WinDivert; **B** injects an inbound UDP packet and verifies a normal UDP socket receives it (B is the "return loop" the engine's `UdpRecvThread` depends on); **C** evaluates the **product's actual installed filter string** to confirm "the phone's UDP/53 is captured" (the DNS fallback path is reachable — directly tied to whether the Wi-Fi Internet icon is stable).
+The auth file has the account on line 1 and password on line 2; environment
+variables `LH_PROBE_USER` / `LH_PROBE_PASS` are also accepted. Credentials are
+never accepted on the command line, printed or logged. Each subcommand emits
+its own `PASS / FAIL / SKIP / NOT_RUN`; SKIP is explicitly **not** a pass.
+Exit codes: `0` all required PASS, `1` failure, `2` no permission/insufficient
+evidence, `3` bad arguments. `driver` requires explicit opt-in and elevation,
+uses a random port + nonce and parses the documentation address correctly;
+it shares the product's capture-filter builder instead of a hand-copied string.
 
-It changes no route / DNS / firewall / registry; exit code `0=WORKING`, `1=BROKEN`, `2=no elevation (unverified)`. **B2 failure pinpoints**: when `WinDivertSend` succeeds but the socket never receives, the problem is `IfIdx` / firewall / network profile — continuing to edit SOCKS5 code is futile. **C2 failure** means the local filter is inconsistent with the DNS fallback and the Wi-Fi Internet icon will flicker intermittently.
+## LH-Mux/1 three-channel data plane (v0.6.7)
 
-Also bundled: `tests/egress_compare.ps1` (read-only, 5-round comparison of explicit-SOCKS5 egress vs transparent egress) to separate "Windows traffic bypass" from "phone cellular CGNAT rotation".
+A single authenticated PC→phone session now carries three logical channels:
+TCP streams (`TCP_OPEN / TCP_DATA / TCP_FIN / TCP_RST`), DNS short
+transactions (`DNS_QUERY / DNS_REPLY`) and UDP contexts (`UDP_OPEN /
+DATAGRAM / UDP_CLOSE`). Windows uses `src/lh_mux_net.cpp` behind the engine;
+Android uses `MuxHostServer.kt` beside (not replacing) SOCKS5 8080/8082,
+HTTP 8081 and the VPN client.
+
+**Transport boundary:** v0.6.7 uses one authenticated TCP connection as the
+transport seam. QUIC/TLS 1.3 remains the recommended long-term transport but
+no QUIC library or NDK is bundled here; swapping in a QUIC adapter does not
+change the flow registry. A single TCP transport has head-of-line blocking —
+do not interpret the 16 end-to-end assertions as a throughput claim.
+
+Set `TransportMode=mux` and `MuxPort=1084` in `exp_policy.ini` to select the
+new backend explicitly; `legacy` (default) keeps the proven SOCKS5 path.
+`auto` currently stays legacy with an explicit log line — no silent fallback.
 
 ## Changelog
+
+### v0.6.7 — changes since v0.6.0
+
+**LH-Mux/1 three-channel data plane (opt-in)**
+- One authenticated PC→phone session carries three logical channels: TCP
+  streams, DNS short transactions and UDP contexts. Windows via
+  `src/lh_mux_net.cpp`, Android via `MuxHostServer.kt`; select with
+  `TransportMode=mux` + `MuxPort=1084` in `exp_policy.ini`. The proven
+  SOCKS5 path stays the default; no silent fallback.
+- Wire format locked by golden vectors (127.0.0.1:80 / 8.8.8.8:53 /
+  1.2.3.4:443) asserted in `mux_test.cpp` AND against the real compiled
+  Kotlin classes on the JVM.
+- Session lifecycle hardened: waiters notified on arrival, auth failures
+  cannot deadlock the reader, faults shut down/join/close in order, flow
+  release sends a cancel RST, locally timed-out opens cancel the remote
+  dial. Half-close correct, no 30 s idle kill, no dropped chunk
+  remainders; limits map to `admission` / `ack-timeout`, never target_fail.
+
+**Bug fixes (PC)**
+- Serial and pipelined SOCKS5 dials share one dial-and-auth path; the
+  precheck / egress probe dials once instead of twice.
+- One dial → exactly one terminal verdict (ok / fail / cancel); cancelled
+  dials never count as failed connections; reply classification is
+  explicit and duplicate / write-only stats fields were removed.
+
+**Experience optimizations**
+- `LinkHelmProbe.exe` (socks5 / fast-ab / health / driver) ships in the
+  runtime win64 package; zero test EXEs; explicit release allowlist.
+- APK 13.7 MiB → ~1.5 MiB: R8 + resource shrinking, unused dependencies
+  removed, platform theme, 256 px WebP logo.
+- Dead code removed; tests/diagnostics are opt-in CMake targets.
+
+**Verification**
+- PC: syntax clean; self-test **62/62**; relay policy **15/15**; mux **59/59**
+  (incl. golden vectors); mux e2e **16/16** (TCP + DNS + UDP on one session).
+- Kotlin golden vectors: **9/9** against real compiled classes (JVM).
+- Android: `assembleRelease` OK, APK v2+v3 signed, versionCode **98 /
+  v0.6.7**, same certificate as previous releases.
+- Driver-level and live-device checks remain the user's own acceptance step
+  (`LinkHelmProbe.exe driver`, real-phone run).
 
 ### v0.6.0 — changes since v0.5.0
 
@@ -163,7 +220,7 @@ Also bundled: `tests/egress_compare.ps1` (read-only, 5-round comparison of expli
   main executable linked.
 - Android: `assembleRelease` succeeded; APK signed and verified with v2/v3.
 - Driver-level and live-device checks remain the user's own acceptance step
-  (`driver_probe.exe`, real-phone run).
+  (`LinkHelmProbe.exe driver`, real-phone run).
 
 ### v0.5.0 — baseline release
 

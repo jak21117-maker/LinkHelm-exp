@@ -22,7 +22,7 @@ object DebugUtils {
      * Shared elapsed-realtime alarm scheduling with the two standard
      * fallbacks: on S+ without the exact-alarm permission -> inexact, and a
      * SecurityException between check and call -> inexact. HostService
-     * (watchdog + two restart slots) and the VPN restart all funnel here.
+     * (watchdog + session-resume) and the VPN restart all funnel here.
      */
     fun scheduleExactOrIdle(
         am: AlarmManager, triggerAtMs: Long, pi: PendingIntent, tag: String

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <vector>
 
@@ -67,10 +68,7 @@ IoResult SendExact(SOCKET s, const uint8_t* buf, int len) {
     return r;
 }
 
-// Thin bool wrappers kept for call sites that do not need the failure kind.
-bool RecvAll(SOCKET s, uint8_t* buf, int len) {
-    return RecvExact(s, buf, len).ok();
-}
+// Thin bool wrapper kept for call sites that do not need the failure kind.
 bool SendAll(SOCKET s, const uint8_t* buf, int len) {
     return SendExact(s, buf, len).ok();
 }
@@ -81,6 +79,14 @@ std::string IoErrorText(const char* stage, const IoResult& r, int elapsed_ms) {
     if (r.kind == IoKind::Timeout) return std::string(stage) + "_TIMEOUT (" + std::to_string(r.bytes) + "B" + tail;
     return std::string(stage) + "_IO (WSA " + std::to_string(r.wsa) + ", " +
            std::to_string(r.bytes) + "B" + tail;
+}
+
+// One I/O -> failure mapping shared by greeting/auth reads in BOTH serial and
+// Fast paths. Treating a timeout or socket error as EOF hides real link faults.
+ExpConnectFail ClassifyIoFailure(const IoResult& r) {
+    if (r.kind == IoKind::Eof) return ExpConnectFail::ReplyEof;
+    if (r.kind == IoKind::Timeout) return ExpConnectFail::ReplyTimeout;
+    return ExpConnectFail::Io;
 }
 
 // Shared SOCKS5 reply parser: VER/RSV/ATYP are protocol errors, REP keeps its
@@ -98,7 +104,15 @@ struct ReplyRead {
     IoResult io;
     int elapsed_ms = 0;
     SocksReply reply;
+    bool header_only = false;  // refusal read from the 4-byte header only
 };
+
+// One I/O -> verdict mapping shared by both read points of ReadSocksReply.
+ReplyVerdict VerdictFromIo(IoKind kind) {
+    return kind == IoKind::Eof     ? ReplyVerdict::Eof
+         : kind == IoKind::Timeout ? ReplyVerdict::Timeout
+                                   : ReplyVerdict::Io;
+}
 
 ReplyRead ReadSocksReply(SOCKET s, std::chrono::steady_clock::time_point deadline) {
     auto t0 = std::chrono::steady_clock::now();
@@ -108,9 +122,7 @@ ReplyRead ReadSocksReply(SOCKET s, std::chrono::steady_clock::time_point deadlin
     out.elapsed_ms = ElapsedMs(t0);
     out.io = io;
     if (!io.ok()) {
-        out.verdict = io.kind == IoKind::Eof    ? ReplyVerdict::Eof
-                    : io.kind == IoKind::Timeout ? ReplyVerdict::Timeout
-                                                 : ReplyVerdict::Io;
+        out.verdict = VerdictFromIo(io.kind);
         return out;
     }
     if (head[0] != 0x05 || head[2] != 0x00 ||
@@ -120,7 +132,14 @@ ReplyRead ReadSocksReply(SOCKET s, std::chrono::steady_clock::time_point deadlin
     out.reply.rep = head[1];
     out.reply.atyp = head[3];
     out.reply.domain = (head[3] == 0x03);
-    if (head[1] != 0x00) { out.verdict = ReplyVerdict::Refused; return out; }
+    if (head[1] != 0x00) {
+        // Keep the existing fast-fail timing: no BND tail read on refusal.
+        // Label it header-only so a truncated frame is never reported as a
+        // fully parsed target-side verdict.
+        out.verdict = ReplyVerdict::Refused;
+        out.header_only = true;
+        return out;
+    }
     if (head[3] == 0x01) {
         uint8_t b[6];
         io = RecvExact(s, b, 6, deadline);
@@ -144,9 +163,7 @@ ReplyRead ReadSocksReply(SOCKET s, std::chrono::steady_clock::time_point deadlin
     out.elapsed_ms = ElapsedMs(t0);
     out.io = io;
     if (!io.ok()) {
-        out.verdict = io.kind == IoKind::Eof    ? ReplyVerdict::Eof
-                    : io.kind == IoKind::Timeout ? ReplyVerdict::Timeout
-                                                 : ReplyVerdict::Io;
+        out.verdict = VerdictFromIo(io.kind);
         return out;
     }
     out.verdict = ReplyVerdict::Ok;
@@ -155,46 +172,71 @@ ReplyRead ReadSocksReply(SOCKET s, std::chrono::steady_clock::time_point deadlin
 
 constexpr int kConnectReplyMs = 18000;  // phone upstream dial is 15000ms
 
+// Fill a timing struct with the fields sampled so far; negative auth/connect
+// means "this phase was not reached" and the field is left untouched.
+void FillTiming(ExpSocks5Timing* t, int tcp_ms, int auth_ms, int connect_ms,
+                int total_ms) {
+    if (!t) return;
+    t->tcp_ms = tcp_ms;
+    if (auth_ms >= 0) t->auth_ms = auth_ms;
+    if (connect_ms >= 0) t->connect_ms = connect_ms;
+    t->total_ms = total_ms;
+}
+
+// One 10-byte IPv4 request for CONNECT / UDP ASSOCIATE. IP and port stay in
+// network order; command 0x03 uses a zero address and zero port.
+void BuildIpv4Request(uint8_t out[10], uint8_t command, uint32_t ip_net,
+                      uint16_t port_net) {
+    out[0] = 0x05; out[1] = command; out[2] = 0x00; out[3] = 0x01;
+    std::memcpy(out + 4, &ip_net, 4);
+    std::memcpy(out + 8, &port_net, 2);
+}
+
+// Classify once, independently of whether the caller wants an error string.
+// A null `err` must never lose the reason (review section 05, defect (1)).
+ExpConnectFail ClassifyReply(const ReplyRead& rr) {
+    switch (rr.verdict) {
+        case ReplyVerdict::Refused:
+            switch (rr.reply.rep) {
+                case 0x06: return ExpConnectFail::UpstreamTimeout;
+                case 0x05: return ExpConnectFail::UpstreamRefused;
+                case 0x03: case 0x04: return ExpConnectFail::UpstreamUnreachable;
+                case 0x01: return ExpConnectFail::ReplyUnknown;
+                case 0x02: case 0x07: case 0x08: return ExpConnectFail::ReplyProtocol;
+                default: return ExpConnectFail::ReplyInvalidRep;
+            }
+        case ReplyVerdict::Eof:     return ExpConnectFail::ReplyEof;
+        case ReplyVerdict::Timeout: return ExpConnectFail::ReplyTimeout;
+        case ReplyVerdict::Io:      return ExpConnectFail::Io;
+        default:                    return ExpConnectFail::Protocol;
+    }
+}
+
 std::string ReplyErrorText(const char* stage, const ReplyRead& rr,
                            ExpConnectFail* fail) {
-    switch (rr.verdict) {
-        case ReplyVerdict::Refused: {
-            // The phone maps its connect exception to REP (ProxyServer.kt
-            // mapConnectErrorToReply). Keep that distinction: REP=0x06 is an
-            // upstream dial timeout, not a phone/link failure.
-            const uint8_t rep = rr.reply.rep;
-            const char* label = "UPSTREAM_ERROR";
-            if (fail) {
-                if (rep == 0x06) {
-                    *fail = ExpConnectFail::UpstreamTimeout;
-                    label = "UPSTREAM_TIMEOUT";
-                } else if (rep == 0x05) {
-                    *fail = ExpConnectFail::UpstreamRefused;
-                    label = "UPSTREAM_REFUSED";
-                } else if (rep == 0x03 || rep == 0x04) {
-                    *fail = ExpConnectFail::UpstreamUnreachable;
-                    label = "UPSTREAM_UNREACHABLE";
-                } else {
-                    *fail = ExpConnectFail::UpstreamGeneral;
-                }
-            }
-            return std::string(stage) + "_" + label + " (REP=0x" +
-                   std::to_string(rep) + ")";
+    const ExpConnectFail reason = ClassifyReply(rr);
+    if (fail) *fail = reason;
+    if (rr.verdict == ReplyVerdict::Refused) {
+        const char* label = "UPSTREAM_ERROR";
+        switch (reason) {
+            case ExpConnectFail::UpstreamTimeout:     label = "UPSTREAM_TIMEOUT"; break;
+            case ExpConnectFail::UpstreamRefused:     label = "UPSTREAM_REFUSED"; break;
+            case ExpConnectFail::UpstreamUnreachable: label = "UPSTREAM_UNREACHABLE"; break;
+            case ExpConnectFail::ReplyUnknown:        label = "REPLY_UNKNOWN"; break;
+            case ExpConnectFail::ReplyProtocol:       label = "REPLY_PROTOCOL"; break;
+            case ExpConnectFail::ReplyInvalidRep:     label = "PROTOCOL_INVALID_REP"; break;
+            default: break;
         }
-        case ReplyVerdict::Eof:
-            if (fail) *fail = ExpConnectFail::ReplyEof;
-            return IoErrorText(stage, rr.io, rr.elapsed_ms);
-        case ReplyVerdict::Timeout:
-            if (fail) *fail = ExpConnectFail::ReplyTimeout;
-            return IoErrorText(stage, rr.io, rr.elapsed_ms);
-        case ReplyVerdict::Io:
-            if (fail) *fail = ExpConnectFail::Io;
-            return IoErrorText(stage, rr.io, rr.elapsed_ms);
-        default:
-            if (fail) *fail = ExpConnectFail::Protocol;
-            return std::string(stage) + "_MALFORMED (VER/RSV/ATYP, " +
-                   std::to_string(rr.elapsed_ms) + "ms)";
+        // Raw REP is kept for cross-device log correlation, in REAL hex.
+        char hex[8];
+        std::snprintf(hex, sizeof(hex), "%X", rr.reply.rep);
+        return std::string(stage) + "_" + label + " (REP=0x" + hex + ")" +
+               (rr.header_only ? " header-only" : "");
     }
+    if (rr.verdict == ReplyVerdict::Malformed)
+        return std::string(stage) + "_MALFORMED (VER/RSV/ATYP, " +
+               std::to_string(rr.elapsed_ms) + "ms)";
+    return IoErrorText(stage, rr.io, rr.elapsed_ms);
 }
 
 // Bounded dial: one failure exit, accurate stage classification.
@@ -283,55 +325,91 @@ bool BuildUserPassBytes(const ExpAuth& auth, std::vector<uint8_t>* out,
     return true;
 }
 
+// One RFC1929 verdict for serial, Fast, G0 and liveness. Both paths used to
+// carry their own copy of these checks, so a strictness fix could land in
+// only one of them.
+bool ValidateAuthReply(const uint8_t ar[2], std::string* err,
+                       ExpConnectFail* fail) {
+    if (ar[0] != 0x01) {
+        if (err) *err = "bad RFC1929 auth reply version";
+        if (fail) *fail = ExpConnectFail::Auth;
+        return false;
+    }
+    if (ar[1] != 0x00) {
+        if (err) *err = "username/password rejected by phone";
+        if (fail) *fail = ExpConnectFail::Auth;
+        return false;
+    }
+    return true;
+}
+
+// Fast pipelines userpass unconditionally; serial may still see method 0x00.
+bool ValidateUserPassMethod(uint8_t ver, uint8_t method, std::string* err,
+                            ExpConnectFail* fail) {
+    if (ver != 0x05 || method != 0x02) {
+        if (err) *err = "server did not select userpass (0x" +
+                        std::to_string(method) + ")";
+        if (fail) *fail = ExpConnectFail::Auth;
+        return false;
+    }
+    return true;
+}
+
 bool HandshakeAuth(SOCKET s, const ExpAuth& auth, std::string* err,
-                   std::chrono::steady_clock::time_point deadline = {}) {
+                   std::chrono::steady_clock::time_point deadline = {},
+                   ExpConnectFail* fail = nullptr) {
+    auto reason = [&](ExpConnectFail f) { if (fail) *fail = f; };
+    reason(ExpConnectFail::None);
     uint8_t greet[] = {0x05, 0x02, 0x00, 0x02};
     if (!SendExact(s, greet, sizeof(greet)).ok()) {
         if (err) *err = "greeting send failed";
+        reason(ExpConnectFail::Io);
         return false;
     }
     uint8_t resp[2];
     IoResult io = RecvExact(s, resp, 2, deadline);
     if (!io.ok()) {
         if (err) *err = IoErrorText("GREETING_REPLY", io, 0);
+        reason(ClassifyIoFailure(io));
         return false;
     }
     if (resp[0] != 0x05) {
         if (err) *err = "not a SOCKS5 server";
+        reason(ExpConnectFail::Protocol);
         return false;
     }
     if (resp[1] == 0x00) return true;
     if (resp[1] != 0x02) {
         if (err) *err = "server wants an auth method we do not offer (0x" +
                         std::to_string(resp[1]) + ")";
+        reason(ExpConnectFail::Auth);
         return false;
     }
     std::vector<uint8_t> req;
-    if (!BuildUserPassBytes(auth, &req, err)) return false;
+    if (!BuildUserPassBytes(auth, &req, err)) {
+        reason(ExpConnectFail::Protocol);
+        return false;
+    }
     if (!SendExact(s, req.data(), static_cast<int>(req.size())).ok()) {
         if (err) *err = "auth send failed";
+        reason(ExpConnectFail::Io);
         return false;
     }
     uint8_t ar[2];
     io = RecvExact(s, ar, 2, deadline);
     if (!io.ok()) {
         if (err) *err = IoErrorText("AUTH_REPLY", io, 0);
+        reason(ClassifyIoFailure(io));
         return false;
     }
-    if (ar[1] != 0x00) {
-        if (err) *err = "username/password rejected by phone";
-        return false;
-    }
-    return true;
+    // RFC1929 sub-negotiation version must be 0x01 in BOTH modes.
+    return ValidateAuthReply(ar, err, fail);
 }
 
 }  // namespace
 
 bool ExpSendAll(SOCKET s, const uint8_t* buf, int len) {
     return SendAll(s, buf, len);
-}
-bool ExpRecvAll(SOCKET s, uint8_t* buf, int len) {
-    return RecvAll(s, buf, len);
 }
 
 bool ExpRecvAllUntil(SOCKET s, uint8_t* buf, int len,
@@ -355,19 +433,69 @@ bool ExpRecvAllUntil(SOCKET s, uint8_t* buf, int len,
     return true;
 }
 
+SOCKET ExpSocks5DialAndAuth(const std::string& phone_ip, uint16_t phone_port,
+                            const ExpAuth& auth, std::string* err,
+                            int* tcp_ms, int* auth_ms, ExpConnectFail* fail,
+                            uint32_t* local_ip_net) {
+    SOCKET s = DialWithTimeout(phone_ip, phone_port, 3000, err, tcp_ms,
+                               local_ip_net, fail);
+    if (s == INVALID_SOCKET) return INVALID_SOCKET;
+    auto t_auth = std::chrono::steady_clock::now();
+    if (!HandshakeAuth(s, auth, err, {}, fail)) {
+        closesocket(s);
+        return INVALID_SOCKET;
+    }
+    if (auth_ms) *auth_ms = ElapsedMs(t_auth);
+    return s;
+}
+
+bool ExpSocks5ConnectAuthed(SOCKET s, uint32_t dst_ip_net,
+                            uint16_t dst_port_net, std::string* err,
+                            ExpConnectFail* fail, ExpSocks5Timing* timing,
+                            int tcp_ms, int auth_ms) {
+    if (fail) *fail = ExpConnectFail::None;
+    auto t_conn = std::chrono::steady_clock::now();
+    uint8_t req[10];
+    BuildIpv4Request(req, 0x01, dst_ip_net, dst_port_net);
+    if (!SendAll(s, req, sizeof(req))) {
+        if (err) *err = "CONNECT_SEND_FAILED";
+        if (fail) *fail = ExpConnectFail::Io;
+        FillTiming(timing, tcp_ms, auth_ms, -1, tcp_ms + auth_ms);
+        return false;
+    }
+    ReplyRead rr = ReadSocksReply(s, t_conn +
+                                     std::chrono::milliseconds(kConnectReplyMs));
+    int conn_ms = ElapsedMs(t_conn);
+    if (rr.verdict != ReplyVerdict::Ok) {
+        // Classify FIRST: an err=nullptr caller must still get the exact
+        // reason (v0.6.4 review §08 defect (3)). Text is built only when
+        // somebody will actually emit it.
+        const ExpConnectFail reason = ClassifyReply(rr);
+        if (fail) *fail = reason;
+        if (err) *err = ReplyErrorText("CONNECT_REPLY", rr, nullptr);
+        FillTiming(timing, tcp_ms, auth_ms, conn_ms,
+                   tcp_ms + auth_ms + conn_ms);
+        return false;
+    }
+    FillTiming(timing, tcp_ms, auth_ms, conn_ms, tcp_ms + auth_ms + conn_ms);
+    return true;
+}
+
 bool ExpSocks5Precheck(const std::string& phone_ip, uint16_t phone_port,
                        const ExpAuth& auth, std::string* err) {
-    SOCKET s = DialWithTimeout(phone_ip, phone_port, 3000, err);
+    SOCKET s = ExpSocks5DialAndAuth(phone_ip, phone_port, auth, err);
     if (s == INVALID_SOCKET) return false;
-    bool ok = HandshakeAuth(s, auth, err);
-    closesocket(s);
-    return ok;
+    closesocket(s);  // precheck never enters the data plane
+    return true;
 }
 
 bool ExpSocks5Liveness(const std::string& phone_ip, uint16_t phone_port,
-                       const ExpAuth& auth, std::string* err) {
+                       const ExpAuth& auth, std::string* err,
+                       LivenessStage* stage) {
+    if (stage) *stage = LivenessStage::Ok;
     SOCKET s = DialWithTimeout(phone_ip, phone_port, 3000, err);
     if (s == INVALID_SOCKET) {
+        if (stage) *stage = LivenessStage::Lan;
         if (err) *err = "phone TCP:" + std::to_string(phone_port) +
                         " unreachable (dial stage) - " + *err;
         return false;
@@ -378,15 +506,17 @@ bool ExpSocks5Liveness(const std::string& phone_ip, uint16_t phone_port,
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO,
                reinterpret_cast<const char*>(&tmo), sizeof(tmo));
     if (!HandshakeAuth(s, auth, err)) {
+        if (stage) *stage = LivenessStage::Auth;
         if (err) *err = "phone SOCKS5 auth failed (auth stage) - " + *err;
         closesocket(s);
         return false;
     }
-    uint8_t req[10] = {0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0};
-    inet_pton(AF_INET, dns::kDefaultResolver, req + 4);
-    const uint16_t resolver_port = htons(dns::kPort);
-    std::memcpy(req + 8, &resolver_port, 2);
+    uint8_t req[10];
+    uint32_t resolver_ip_net = 0;
+    inet_pton(AF_INET, dns::kDefaultResolver, &resolver_ip_net);
+    BuildIpv4Request(req, 0x01, resolver_ip_net, htons(dns::kPort));
     if (!SendAll(s, req, sizeof(req))) {
+        if (stage) *stage = LivenessStage::Upstream;
         if (err) *err = std::string("liveness CONNECT ") +
                         dns::kDefaultResolver + ":53 send failed";
         closesocket(s);
@@ -396,6 +526,7 @@ bool ExpSocks5Liveness(const std::string& phone_ip, uint16_t phone_port,
                                      std::chrono::milliseconds(4000));
     closesocket(s);
     if (rr.verdict != ReplyVerdict::Ok) {
+        if (stage) *stage = LivenessStage::Upstream;
         if (err) *err = std::string("liveness CONNECT ") +
                         dns::kDefaultResolver + ":53 (reply stage) " +
                         ReplyErrorText("REPLY", rr, nullptr);
@@ -412,59 +543,19 @@ SOCKET ExpSocks5TcpConnect(const std::string& phone_ip, uint16_t phone_port,
                            ExpConnectFail* fail) {
     auto t0 = std::chrono::steady_clock::now();
     if (fail) *fail = ExpConnectFail::None;
-    int tcp_ms = 0;
-    SOCKET s = DialWithTimeout(phone_ip, phone_port, 3000, err, &tcp_ms,
-                                local_ip_net, fail);
+    int tcp_ms = 0, auth_ms = 0;
+    // v0.6.6: the serial path uses the SAME dial+auth and CONNECT stages as
+    // G0/liveness. One owner closes the socket on every early exit.
+    SOCKET s = ExpSocks5DialAndAuth(phone_ip, phone_port, auth, err,
+                                    &tcp_ms, &auth_ms, fail, local_ip_net);
     if (s == INVALID_SOCKET) {
-        if (timing) { timing->tcp_ms = tcp_ms; timing->total_ms = tcp_ms; }
+        FillTiming(timing, tcp_ms, -1, -1, ElapsedMs(t0));
         return INVALID_SOCKET;
     }
-    auto t_auth = std::chrono::steady_clock::now();
-    if (!HandshakeAuth(s, auth, err)) {
-        if (fail) *fail = ExpConnectFail::Auth;
-        if (timing) {
-            timing->tcp_ms = tcp_ms;
-            timing->auth_ms = ElapsedMs(t_auth);
-            timing->total_ms = ElapsedMs(t0);
-        }
+    if (!ExpSocks5ConnectAuthed(s, dst_ip_net, dst_port_net, err, fail,
+                                timing, tcp_ms, auth_ms)) {
         closesocket(s);
         return INVALID_SOCKET;
-    }
-    int auth_ms = ElapsedMs(t_auth);
-    auto t_conn = std::chrono::steady_clock::now();
-    uint8_t req[10] = {0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0};
-    std::memcpy(req + 4, &dst_ip_net, 4);
-    std::memcpy(req + 8, &dst_port_net, 2);
-    if (!SendAll(s, req, sizeof(req))) {
-        if (err) *err = "CONNECT_SEND_FAILED";
-        if (fail) *fail = ExpConnectFail::Io;
-        if (timing) {
-            timing->tcp_ms = tcp_ms;
-            timing->auth_ms = auth_ms;
-            timing->total_ms = ElapsedMs(t0);
-        }
-        closesocket(s);
-        return INVALID_SOCKET;
-    }
-    // Request and the whole segmented reply share ONE monotonic deadline.
-    ReplyRead rr = ReadSocksReply(s, t_conn +
-                                     std::chrono::milliseconds(kConnectReplyMs));
-    if (rr.verdict != ReplyVerdict::Ok) {
-        if (err) *err = ReplyErrorText("CONNECT_REPLY", rr, fail);
-        if (timing) {
-            timing->tcp_ms = tcp_ms;
-            timing->auth_ms = auth_ms;
-            timing->connect_ms = ElapsedMs(t_conn);
-            timing->total_ms = ElapsedMs(t0);
-        }
-        closesocket(s);
-        return INVALID_SOCKET;
-    }
-    if (timing) {
-        timing->tcp_ms = tcp_ms;
-        timing->auth_ms = auth_ms;
-        timing->connect_ms = ElapsedMs(t_conn);
-        timing->total_ms = ElapsedMs(t0);
     }
     return s;
 }
@@ -481,72 +572,67 @@ SOCKET ExpSocks5TcpConnectFast(const std::string& phone_ip, uint16_t phone_port,
     SOCKET s = DialWithTimeout(phone_ip, phone_port, 3000, err, &tcp_ms,
                                 local_ip_net, fail);
     if (s == INVALID_SOCKET) {
-        if (timing) { timing->tcp_ms = tcp_ms; timing->total_ms = tcp_ms; }
+        FillTiming(timing, tcp_ms, -1, -1, tcp_ms);
         return INVALID_SOCKET;
     }
     std::vector<uint8_t> userpass;
     if (!BuildUserPassBytes(auth, &userpass, err)) {
         if (fail) *fail = ExpConnectFail::Protocol;
         closesocket(s);
-        if (timing) { timing->tcp_ms = tcp_ms; timing->total_ms = ElapsedMs(t0); }
+        FillTiming(timing, tcp_ms, -1, -1, ElapsedMs(t0));
         return INVALID_SOCKET;
     }
     std::vector<uint8_t> wire;
     wire.reserve(4 + userpass.size() + 10);
     wire.push_back(0x05); wire.push_back(0x01); wire.push_back(0x02);
     wire.insert(wire.end(), userpass.begin(), userpass.end());
-    wire.push_back(0x05); wire.push_back(0x01); wire.push_back(0x00);
-    wire.push_back(0x01);
-    uint8_t ip4[4];
-    std::memcpy(ip4, &dst_ip_net, 4);
-    wire.insert(wire.end(), ip4, ip4 + 4);
-    wire.push_back(static_cast<uint8_t>(dst_port_net & 0xFF));
-    wire.push_back(static_cast<uint8_t>((dst_port_net >> 8) & 0xFF));
+    uint8_t req[10];
+    BuildIpv4Request(req, 0x01, dst_ip_net, dst_port_net);
+    wire.insert(wire.end(), req, req + sizeof(req));
     auto t_pipe = std::chrono::steady_clock::now();
     if (!SendAll(s, wire.data(), static_cast<int>(wire.size()))) {
         if (err) *err = "pipelined handshake send failed";
         if (fail) *fail = ExpConnectFail::Io;
-        if (timing) { timing->tcp_ms = tcp_ms; timing->total_ms = ElapsedMs(t0); }
+        FillTiming(timing, tcp_ms, -1, -1, ElapsedMs(t0));
         closesocket(s);
         return INVALID_SOCKET;
     }
     auto deadline = t_pipe + std::chrono::milliseconds(kConnectReplyMs);
     uint8_t msel[2];
     IoResult io = RecvExact(s, msel, 2, deadline);
-    if (!io.ok() || msel[0] != 0x05 || msel[1] != 0x02) {
-        if (err) *err = !io.ok() ? IoErrorText("GREETING_REPLY", io, ElapsedMs(t_pipe))
-                                 : "server did not select userpass (0x" +
-                                   std::to_string(msel[1]) + ")";
-        if (fail) *fail = !io.ok() ? ExpConnectFail::ReplyEof : ExpConnectFail::Auth;
-        if (timing) { timing->tcp_ms = tcp_ms; timing->auth_ms = ElapsedMs(t_pipe);
-                      timing->total_ms = ElapsedMs(t0); }
+    if (!io.ok()) {
+        if (err) *err = IoErrorText("GREETING_REPLY", io, ElapsedMs(t_pipe));
+        if (fail) *fail = ClassifyIoFailure(io);
+        FillTiming(timing, tcp_ms, ElapsedMs(t_pipe), -1, ElapsedMs(t0));
+        closesocket(s); return INVALID_SOCKET;
+    }
+    if (!ValidateUserPassMethod(msel[0], msel[1], err, fail)) {
+        FillTiming(timing, tcp_ms, ElapsedMs(t_pipe), -1, ElapsedMs(t0));
         closesocket(s); return INVALID_SOCKET;
     }
     uint8_t ar[2];
     io = RecvExact(s, ar, 2, deadline);
-    if (!io.ok() || ar[1] != 0x00) {
-        if (err) *err = !io.ok() ? IoErrorText("AUTH_REPLY", io, ElapsedMs(t_pipe))
-                                 : "username/password rejected by phone";
-        if (fail) *fail = !io.ok() ? ExpConnectFail::ReplyEof : ExpConnectFail::Auth;
-        if (timing) { timing->tcp_ms = tcp_ms; timing->auth_ms = ElapsedMs(t_pipe);
-                      timing->total_ms = ElapsedMs(t0); }
+    if (!io.ok()) {
+        if (err) *err = IoErrorText("AUTH_REPLY", io, ElapsedMs(t_pipe));
+        if (fail) *fail = ClassifyIoFailure(io);
+        FillTiming(timing, tcp_ms, ElapsedMs(t_pipe), -1, ElapsedMs(t0));
+        closesocket(s); return INVALID_SOCKET;
+    }
+    if (!ValidateAuthReply(ar, err, fail)) {
+        FillTiming(timing, tcp_ms, ElapsedMs(t_pipe), -1, ElapsedMs(t0));
         closesocket(s); return INVALID_SOCKET;
     }
     int auth_ms = ElapsedMs(t_pipe);
     ReplyRead rr = ReadSocksReply(s, deadline);
     if (rr.verdict != ReplyVerdict::Ok) {
-        if (err) *err = ReplyErrorText("CONNECT_REPLY", rr, fail);
-        if (timing) { timing->tcp_ms = tcp_ms; timing->auth_ms = auth_ms;
-                      timing->connect_ms = ElapsedMs(t_pipe) - auth_ms;
-                      timing->total_ms = ElapsedMs(t0); }
+        const std::string reply_error = ReplyErrorText("CONNECT_REPLY", rr, fail);
+        if (err) *err = reply_error;
+        FillTiming(timing, tcp_ms, auth_ms, ElapsedMs(t_pipe) - auth_ms,
+                   ElapsedMs(t0));
         closesocket(s); return INVALID_SOCKET;
     }
-    if (timing) {
-        timing->tcp_ms = tcp_ms;
-        timing->auth_ms = auth_ms;
-        timing->connect_ms = ElapsedMs(t_pipe) - auth_ms;
-        timing->total_ms = ElapsedMs(t0);
-    }
+    FillTiming(timing, tcp_ms, auth_ms, ElapsedMs(t_pipe) - auth_ms,
+               ElapsedMs(t0));
     return s;
 }
 
@@ -561,7 +647,8 @@ bool ExpSocks5UdpAssociate(const std::string& phone_ip, uint16_t phone_port,
         closesocket(ctrl);
         return false;
     }
-    uint8_t req[10] = {0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0};
+    uint8_t req[10];
+    BuildIpv4Request(req, 0x03, 0, 0);
     if (!SendAll(ctrl, req, sizeof(req))) {
         if (err) *err = "UDP ASSOCIATE send failed";
         closesocket(ctrl);

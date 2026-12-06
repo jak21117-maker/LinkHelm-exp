@@ -60,7 +60,6 @@ import androidx.compose.foundation.Image
 import androidx.compose.ui.res.painterResource
 import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 
 // --- Runtime UI language (i18n) ---
@@ -451,8 +450,7 @@ class MainActivity : ComponentActivity(), WifiP2pManager.ConnectionInfoListener 
 
             Spacer(modifier = Modifier.height(20.dp))
 
-            Button(
-                onClick = {
+            SaveActionButton(L10n.tr("Save", "保存")) {
                     // v1.5.0: validate BEFORE saving — invalid input must be
                     // refused loudly, never silently regenerated.
                     if (!ssid.trim().startsWith("DIRECT-")) {
@@ -465,17 +463,17 @@ class MainActivity : ComponentActivity(), WifiP2pManager.ConnectionInfoListener 
                     }
                     if (ssid.isBlank() || ssid.encodeToByteArray().size > 32) {
                         Toast.makeText(this@MainActivity, L10n.tr("SSID must not be empty or exceed 32 bytes", "SSID 不能为空且不能超过 32 字节"), Toast.LENGTH_SHORT).show()
-                        return@Button
+                        return@SaveActionButton
                     }
                     if (!HostCredentials.isValidPassword(password)) {
                         Toast.makeText(this@MainActivity, L10n.tr("Password must be 8-63 chars with both letters and digits", "密码需 8-63 位且同时包含字母和数字"), Toast.LENGTH_SHORT).show()
-                        return@Button
+                        return@SaveActionButton
                     }
                     val now = System.currentTimeMillis()
                     val remain = 10_000 - (now - lastSaveAt)
                     if (remain > 0) {
                         Toast.makeText(this@MainActivity, L10n.tr("Saving too frequent. Try again in ${"%.0f".format(remain / 1000.0)} s", "保存太频繁，请 ${"%.0f".format(remain / 1000.0)} 秒后再试"), Toast.LENGTH_SHORT).show()
-                        return@Button
+                        return@SaveActionButton
                     }
                     confirmAndRun(
                         L10n.tr("Confirm network settings change", "确认更改网络设置"),
@@ -490,17 +488,6 @@ class MainActivity : ComponentActivity(), WifiP2pManager.ConnectionInfoListener 
                         restartHostIfRunning()
                         showSettings.value = false
                     }
-                },
-                modifier = Modifier.fillMaxWidth().height(52.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = MaterialTheme.colorScheme.primary,
-                    contentColor = MaterialTheme.colorScheme.background
-                ),
-                shape = RoundedCornerShape(16.dp)
-            ) {
-                Icon(Icons.Default.Save, null)
-                Spacer(Modifier.width(8.dp))
-                Text(L10n.tr("Save", "保存"), fontWeight = FontWeight.ExtraBold, letterSpacing = 1.sp)
             }
 
             Spacer(modifier = Modifier.height(12.dp))
@@ -603,8 +590,7 @@ class MainActivity : ComponentActivity(), WifiP2pManager.ConnectionInfoListener 
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            Button(
-                onClick = {
+            SaveActionButton(L10n.tr("Save Account", "保存账户")) {
                     val u = socksUser.trim()
                     val p = socksPass.trim()
                     if (!ProxyServer.SOCKS_CREDENTIAL_REGEX.matches(u) ||
@@ -615,7 +601,7 @@ class MainActivity : ComponentActivity(), WifiP2pManager.ConnectionInfoListener 
                             L10n.tr("Username/password must be 8-13 alphanumeric characters", "账号/密码需 8-13 位英文字母和数字组合"),
                             Toast.LENGTH_LONG
                         ).show()
-                        return@Button
+                        return@SaveActionButton
                     }
                     confirmAndRun(
                         L10n.tr("Confirm SOCKS5 account change", "确认更改 SOCKS5 账户"),
@@ -632,20 +618,28 @@ class MainActivity : ComponentActivity(), WifiP2pManager.ConnectionInfoListener 
                         socksPass = p
                         Toast.makeText(this@MainActivity, L10n.tr("SOCKS5 account updated, effective immediately", "SOCKS5 账户已更新，立即生效"), Toast.LENGTH_LONG).show()
                     }
-                },
-                modifier = Modifier.fillMaxWidth().height(52.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = MaterialTheme.colorScheme.primary,
-                    contentColor = MaterialTheme.colorScheme.background
-                ),
-                shape = RoundedCornerShape(16.dp)
-            ) {
-                Icon(Icons.Default.Save, null)
-                Spacer(Modifier.width(8.dp))
-                Text(L10n.tr("Save Account", "保存账户"), fontWeight = FontWeight.ExtraBold, letterSpacing = 1.sp)
             }
     }
 
+    }
+
+    /** Shared primary action: identical appearance, caller keeps its own
+     *  validation, toast and restart behaviour. */
+    @Composable
+    private fun SaveActionButton(label: String, onClick: () -> Unit) {
+        Button(
+            onClick = onClick,
+            modifier = Modifier.fillMaxWidth().height(52.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = MaterialTheme.colorScheme.primary,
+                contentColor = MaterialTheme.colorScheme.background
+            ),
+            shape = RoundedCornerShape(16.dp)
+        ) {
+            Icon(Icons.Default.Save, null)
+            Spacer(Modifier.width(8.dp))
+            Text(label, fontWeight = FontWeight.ExtraBold, letterSpacing = 1.sp)
+        }
     }
 
     @Composable
@@ -1509,11 +1503,12 @@ class MainActivity : ComponentActivity(), WifiP2pManager.ConnectionInfoListener 
             }
             isHostRunning.value = true
             appendUiLog(L10n.tr("Starting sharing service...", "正在启动分享服务..."))
-            // beta1.0.53: tell the user which keep-alive channels are armed and
+            // Tell the user which keep-alive channel is armed (a single
+            // 3-minute AlarmManager watchdog; no JobScheduler/boot restore).
             appendUiLog(
                 L10n.tr(
-                    "Keep-alive armed: 2-min watchdog + JobScheduler + boot restore",
-                    "保活已启用：2 分钟看门狗 + JobScheduler + 开机恢复"
+                    "Keep-alive armed: 3-min watchdog alarm",
+                    "保活已启用：3 分钟看门狗闹钟"
                 )
             )
             if (isBackgroundRestricted()) {

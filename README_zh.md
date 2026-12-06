@@ -1,18 +1,18 @@
 # LinkHelm-exp
 
-**v0.6.0 —— DNS 统一调度、共享执行更高效、连接统计更清晰**
+**v0.6.7 —— 三路 Mux 数据面真正打通、APK 体积缩小 10 倍、源码更精简**
 
-> ### 自 v0.5.0 到 v0.6.0 的更新
-> - **DNS 统一调度** —— 两端各由一个共享 DNS 入口完成构包、应答匹配与探测；UI、看门狗与手机端服务直接调用。校验采用无符号事务 ID 与正确 opcode 掩码；一次诊断复用单个 SOCKS5 UDP 关联。
-> - **运行效率** —— 共享子进程执行器（有界排水＋超时）、表驱动统计、UI 控件与字体缓存；手机端拒绝路径不再整表复制 metrics()；每个握手阶段由单一单调截止时间约束。
-> - **统计与日志更清晰** —— 目标侧失败（上游超时/拒绝/不可达）与代理链路异常分开计数；取消的拨号不计入失败；默认日志为简洁的周期汇总，逐流原因保留在详细日志。
-> - **Android** —— versionName v0.6.0，versionCode 91；手机端 SOCKS5 Host 数据面与签名身份与主线应用一致。
+> ### 自 v0.6.0 到 v0.6.7 的更新
+> - **LH-Mux/1 三路数据面** —— 单条已认证 PC→手机会话承载 TCP 流、DNS 短事务与 UDP 上下文；线上格式由双端黄金向量锁定（C++ 测试 + 真实编译的 Kotlin 类）。经 `TransportMode=mux` 显式启用；已验证的 SOCKS5 路径保持默认。
+> - **可靠性修复** —— 会话生命周期加固（不再固定时长空等、读线程不再死锁、拨号不再泄漏）、端点编解码双端统一、DNS 查询修复并以显式错误回报而非挂死、TCP 半关闭语义保留。
+> - **APK 体积缩小 10 倍** —— R8 + 资源收缩、移除未用依赖、资源优化：13.7 MiB → 约 1.5 MiB。
+> - **更精简的包与源码** —— 统一的 `LinkHelmProbe.exe` 诊断工具随正式包交付、零测试 EXE、死代码清除、发布白名单明确。
 >
 > 详见 [RELEASE_NOTES.md](RELEASE_NOTES.md)。
 
 **基线：v0.5.0 —— 实验分支：无虚拟网卡的透明代理（WinDivert + SOCKS5），基于 LinkHelm 1.1.3 基线重建**
 
-本仓库是 LinkHelm 的独立实验分支。源码基线为 **v1.1.3**（`backup_v1.1.3/`：界面打磨、重连治理、ICS 共享与文件传输原样保留）；移除 Wintun+lwIP 与商店加速，数据面替换为 WinDivert+SOCKS5（relay 层对齐 ProxyBridge 架构）。
+本仓库是 LinkHelm 的独立实验分支。代码源自 LinkHelm 1.1.3 桌面端（界面打磨、重连治理、ICS 共享与文件传输保留）；已移除 Wintun+lwIP 与商店加速，数据面替换为 WinDivert+SOCKS5（relay 层对齐 ProxyBridge 架构）。
 
 目标：**无 TUN/虚拟网卡、不改系统默认路由** —— 让 Windows 原生应用透明地经手机（Wi-Fi Direct 链路上的 SOCKS5 Host）访问互联网，同时**真实 Wi-Fi 网卡保持"已连接 Internet"显示**（NCSI 探测走同一条捕获路径；不劫持注册表）。
 
@@ -20,7 +20,7 @@
 
 ## 与主线（LinkHelm 1.1.3）的差异
 
-| 项目 | 主线 LinkHelm 1.1.3 | LinkHelm-exp v0.6.0 |
+| 项目 | 主线 LinkHelm 1.1.3 | LinkHelm-exp v0.6.7 |
 |---|---|---|
 | 数据面 | Wintun (TUN) → hev-socks5-tunnel (lwIP) → SOCKS5 | WinDivert 拦截 → 本地 TCP 反射桥 / SOCKS5 UDP ASSOCIATE → SOCKS5 |
 | 虚拟网卡 | LinkHelm-IwIP（lwIP 网卡） | **无** |
@@ -67,7 +67,7 @@ cmake -S . -B build -G "MinGW Makefiles" ^
 cmake --build build --parallel
 ```
 
-产物 `build/LinkHelmExp.exe`（静态链接 libgcc/libstdc++/winpthread，无运行时 DLL 依赖）。WinDivert 经 `LoadLibrary` 加载，无需导入库。
+产物 `build/LinkHelmExp.exe`（静态链接 libgcc/libstdc++/winpthread，无运行时 DLL 依赖）。WinDivert 经 `LoadLibrary` 加载，无需导入库。测试与诊断默认不构建：`-DLH_BUILD_TESTS=ON` / `-DLH_BUILD_DIAGNOSTICS=ON`；发布 staging 使用明确白名单，绝不拷贝 `build/*.exe`。
 
 ## 部署（dist/）
 
@@ -82,52 +82,98 @@ engine/linkhelm_ics.exe    ICS 共享模块（与主线同源构建）
 
 ## 实验边界（如实声明）
 
-- **驱动层本机未实测**：开发机 `WinDivertOpen` 返回 `err=5`（无管理员）。包内附 `tests/driver_probe.exe`：**以管理员运行一次性判定**"真实出站包能否被捕获"与"注入的入站 UDP 包能否被普通 socket 收到"（后者即 UDP 回环）。未提权时明确打印 `SKIP / NOT PROVEN` —— 不算通过。
-- `tests/exp_selftest.cpp` 只保留跨真实 socket 的端到端断言；纯函数/自证类断言按要求移除。**断言数量不代表能上网** —— 驱动层只有 `driver_probe.exe` 有裁判权。
+- **驱动层本机未实测**：开发机 `WinDivertOpen` 返回 `err=5`（无管理员）。以管理员运行 `LinkHelmProbe.exe driver` 判定真实出站包能否被捕获、注入的入站 UDP 能否被普通 socket 收到。未提权时打印 `SKIP / NOT PROVEN` —— 不算通过。
+- `tests/exp_selftest.cpp`、`tests/mux_test.cpp` 仅供 CI；正式包不含任何测试 EXE。断言数量不代表能上网。
 - IPv6 全局单播出口**明确拦截并计数**（手机 SOCKS5 无 IPv6 能力）；本地链路本地/多播放行。DNS 代理对 AAAA 返回 NOERROR 空应答。
 - UDP:443 / IPv6 / AAAA 策略由可选的 `exp_policy.ini` 控制；**默认值为真机验证过的稳定值**；模板见 `exp_policy.ini.example`。一次只改一项，保留日志。
 - NAT 键冲突（不同本机地址/目标端口复用同一 `{dst_ip, src_port}`）**拒绝复用并计数**；FIN/RST 立即注销映射（对齐 ProxyBridge conntrack），另有 15 秒静默兜底回收。
 - IP 分片包（非首片）无法匹配 NAT 表，按策略丢弃（LAN MTU 1500 下罕见）。
-- 每条 TCP 连接 2 个泵线程；并发默认**自适应 AIMD**（初始 8，手机饱和减半，连续 16 次成功 +1，范围 2–12）；`ConnectConcurrency` 可钉死做 A/B 实验。
+- 每条 TCP 连接 2 个泵线程，由 TCP 会话预算约束；原先的 `ConnectConcurrency` 配置项从未参与限流，已移除。
 - 多设备网关（FORWARD+NAT）按设计文档属独立课题，本仓库不承诺。
 
 ## 目录
 
 ```
 src/          PC 端源码（app_main / exp_engine / exp_socks5 / net_control / file_transfer / tray）
-tests/        自测与探针工具
+tests/        仅 CI 自测（不进入 win64.zip）
+tools/        LinkHelmProbe 统一诊断工具源码
 android/      手机端 SOCKS5 Host（Kotlin）
 windivert/    WinDivert 头文件与运行时文件
 engine/       linkhelm_ics.exe（app_main 启动的 ICS 辅助程序）
 ci/           本地签名用的 debug keystore
 ```
 
-## 真机诊断：先跑 `socks5_probe.exe`（无需管理员）
+## 真机诊断：统一的 `LinkHelmProbe.exe`
 
-手机 LinkHelm Host 不变、PC 连上 Wi-Fi Direct 网络后，运行随包的**只读探测**：
-
-```
-tests\socks5_probe.exe 192.168.49.1 8080 <账号> <密码>
-```
-
-不改路由/网卡/DNS/注册表，不加载 WinDivert 驱动，只打印：认证与 TCP CONNECT 是否成功、`UDP ASSOCIATE` 返回的 `BND.ADDR/BND.PORT`、实际 UDP 回包源端口与 ATYP/FRAG、生产函数 `ExpSocks5UdpRecv` 的返回码。凭据仅经命令行传入 —— 不打印、不落日志。
-
-一次输出即可区分三类问题：手机根本没开 UDP relay（ASSOCIATE 失败或 4 秒无应答）、手机回包端口与 `BND.PORT` 不一致（早期版本会永久杀死接收线程；当前版本已兼容）、回包 ATYP/FRAG 不标准。这正是架构评审反复强调的未知项 —— "用实测证明，不要假设手机 SOCKS5 完全标准"。
-
-## 真机验收第一步：`driver_probe.exe`（需管理员）
+自 v0.6.7 起，`LinkHelmProbe.exe` **随正式 win64 包一起交付**；CI 测试 EXE 仍然排除。
 
 ```
-以管理员运行  tests\driver_probe.exe 192.168.49.1
+LinkHelmProbe.exe socks5   --phone 192.168.49.1 --auth-file creds.txt
+LinkHelmProbe.exe fast-ab  --phone 192.168.49.1 --rounds 20 --auth-file creds.txt
+LinkHelmProbe.exe health   --phone 192.168.49.1 --auth-file creds.txt
+LinkHelmProbe.exe driver   --phone 192.168.49.1     （需管理员）
+LinkHelmProbe.exe all      --phone 192.168.49.1 --include-driver
 ```
 
-用 RFC 5737 文档地址 `203.0.113.7` 与极窄过滤器做三件事：
-**A** 验证真实出站 UDP 包能被 WinDivert 捕获；**B** 注入入站 UDP 包并验证普通 UDP socket 能收到（B 即引擎 `UdpRecvThread` 依赖的"回环"）；**C** 用**产品实际安装的过滤串**评估，确认"手机 UDP/53 被捕获"（DNS 兜底路径可达 —— 直接关系 Wi-Fi Internet 图标是否稳定）。
+凭据文件第 1 行账号、第 2 行密码；也可用环境变量 `LH_PROBE_USER` /
+`LH_PROBE_PASS`。凭据不经命令行、不打印、不落日志。每个子命令独立输出
+`PASS / FAIL / SKIP / NOT_RUN`，SKIP 明确**不算通过**。退出码：
+`0` 全部必测通过、`1` 失败、`2` 无权限/证据不足、`3` 参数错误。`driver`
+必须显式开启且提权，使用随机端口 + nonce，并正确解析文档地址；过滤串
+与产品共用同一构建函数，不再手抄。
 
-不改路由/DNS/防火墙/注册表；退出码 `0=WORKING`、`1=BROKEN`、`2=未提权（未验证）`。**B2 失败定位**：`WinDivertSend` 成功但 socket 收不到时，问题在 `IfIdx` / 防火墙 / 网络配置文件 —— 继续改 SOCKS5 代码徒劳。**C2 失败**说明本地过滤串与 DNS 兜底不一致，Wi-Fi Internet 图标会间歇闪烁。
+## LH-Mux/1 三路数据面（v0.6.7）
 
-另附 `tests/egress_compare.ps1`（只读，5 轮对比显式 SOCKS5 出口 vs 透明出口），用于区分"Windows 流量绕过"与"手机蜂窝 CGNAT 轮换"。
+单条已认证 PC→手机会话现在承载三类逻辑通道：TCP 流（`TCP_OPEN / TCP_DATA /
+TCP_FIN / TCP_RST`）、DNS 短事务（`DNS_QUERY / DNS_REPLY`）和 UDP 上下文
+（`UDP_OPEN / DATAGRAM / UDP_CLOSE`）。Windows 侧由 `src/lh_mux_net.cpp`
+接入引擎；Android 侧由 `MuxHostServer.kt` 提供服务，与 SOCKS5 8080/8082、
+HTTP 8081、VPN 客户端并存，不替换它们。
+
+**传输边界**：v0.6.7 用一条已认证的 TCP 连接作为传输层接缝。QUIC/TLS 1.3
+仍是推荐的长期方案，但本版本未捆绑 QUIC 库或 NDK；将来换成 QUIC 适配器
+不需要改流注册表。单 TCP 传输存在队头阻塞，16 项端到端断言不代表吞吐结论。
+
+在 `exp_policy.ini` 中设置 `TransportMode=mux`、`MuxPort=1084` 显式启用新后端；
+默认 `legacy` 保持已验证的 SOCKS5 路径。`auto` 目前保持 legacy 并明确记日志，
+不做静默降级。
 
 ## Changelog（变更日志）
+
+### v0.6.7 — 自 v0.6.0 以来的变化
+
+**LH-Mux/1 三路数据面（可选启用）**
+- 单条已认证 PC→手机会话承载三类逻辑通道：TCP 流、DNS 短事务、UDP 上下文。
+  Windows 侧经 `src/lh_mux_net.cpp` 接入，Android 侧由 `MuxHostServer.kt`
+  提供服务；在 `exp_policy.ini` 中设置 `TransportMode=mux` +
+  `MuxPort=1084` 启用。已验证的 SOCKS5 路径保持默认，不做静默降级。
+- 线上格式由黄金向量锁定（127.0.0.1:80 / 8.8.8.8:53 / 1.2.3.4:443），在
+  `mux_test.cpp` 与真实编译的 Kotlin 类（JVM）两侧断言。
+- 会话生命周期加固：等待者到达即唤醒、认证失败不再死锁读线程、故障按
+  顺序 shutdown/join/关闭、流释放发送取消 RST、本地超时取消远端拨号。
+  半关闭语义正确、无 30 秒空闲断流、不再丢弃分块剩余字节；限额归入
+  `admission` / `ack-timeout`，不计入 target_fail。
+
+**Bug 修复（PC）**
+- 串行与流水线 SOCKS5 拨号共用同一条 dial-and-auth 路径；预检 / 出口探测
+  只拨一次，不再两次。
+- 一次拨号 → 恰好一个终态（成功 / 失败 / 取消）；取消的拨号不再计入建连
+  失败；应答分类显式化，删除重复与只写不读的统计字段。
+
+**体验优化**
+- `LinkHelmProbe.exe`（socks5 / fast-ab / health / driver）随正式 win64 包
+  交付；零测试 EXE；发布 staging 使用明确白名单。
+- APK 13.7 MiB → 约 1.5 MiB：R8 + 资源收缩、移除未用依赖、平台主题、
+  256 px WebP 图标。
+- 清除死代码；测试/诊断改为 CMake 可选目标。
+
+**验证**
+- PC：语法检查通过；自测 **62/62**；中继策略 **15/15**；mux **59/59**
+  （含黄金向量）；mux e2e **16/16**（单会话 TCP + DNS + UDP 真实互通）。
+- Kotlin 黄金向量：**9/9**（真实编译产物，JVM）。
+- Android：`assembleRelease` 成功，APK v2+v3 签名，versionCode **98 /
+  v0.6.7**，证书与此前版本一致。
+- 驱动层与真机验收仍由使用者自行完成（`LinkHelmProbe.exe driver`、真机运行）。
 
 ### v0.6.0 — 自 v0.5.0 以来的变化
 
@@ -157,7 +203,7 @@ tests\socks5_probe.exe 192.168.49.1 8080 <账号> <密码>
 **验证**
 - PC：语法检查通过；自测 **40/40**；中继策略测试 **15/15**；主程序链接成功。
 - Android：`assembleRelease` 成功；APK 以 v2/v3 方案签名并验证通过。
-- 驱动层与真机验收仍由使用者自行完成（`driver_probe.exe`、真机运行）。
+- 驱动层与真机验收仍由使用者自行完成（`LinkHelmProbe.exe driver`、真机运行）。
 
 ### v0.5.0 — 基线版本
 

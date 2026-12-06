@@ -19,15 +19,7 @@ class WiFiDirectBroadcastReceiver(
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
             WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION -> {
-                val state = intent.getIntExtra(WifiP2pManager.EXTRA_WIFI_STATE, -1)
-                // Optional: Notify activity if Wifi P2P is disabled
-                if (state != WifiP2pManager.WIFI_P2P_STATE_ENABLED) {
-                    // Wi-Fi Direct is OFF
-                }
-            }
-            WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> {
-                // We don't need this for the Host, but if you scan for peers,
-                // you would check permissions here too.
+                // Read-only: a P2P disable notice is shown, never acted on.
             }
             WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> {
                 val networkInfo = intent.getParcelableExtra<NetworkInfo>(WifiP2pManager.EXTRA_NETWORK_INFO)
@@ -61,7 +53,7 @@ class WiFiDirectBroadcastReceiver(
                 }
             }
             WifiP2pManager.WIFI_P2P_THIS_DEVICE_CHANGED_ACTION -> {
-                // Respond to this device's wifi state changing
+                // Read-only: this device's details are not consumed yet.
             }
         }
     }

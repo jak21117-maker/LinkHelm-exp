@@ -252,7 +252,10 @@ class ProxyServer internal constructor(
 
     private val rejectedGlobalLimit = AtomicLong(0)
     private val rejectedPerClientLimit = AtomicLong(0)
+    /** v0.6.6: non-terminal quota attempts (wait loop) — never a reject. */
+    private val quotaWaitAttempts = AtomicLong(0)
     private val rejectedPoolSaturated = AtomicLong(0)
+    private val replyWriteFailures = AtomicLong(0)
 
     // "only under extreme congestion; never in normal operation"). When the
     // 拥堵时 300, never below the 200 floor); it relaxes after <95% holds
@@ -343,22 +346,6 @@ class ProxyServer internal constructor(
         val target = if (enabled) TURBO_MAX_THREADS else NORMAL_MAX_THREADS
         if (config.maxThreads == target) return
         applySessionProfile(if (enabled) SessionProfile.TURBO else SessionProfile.STANDARD)
-    }
-
-    // compatibility. beta1.0.3 turned it into a micro-kernel that only gated
-    // nothing"). As of beta1.0.51 that tracking is ALWAYS ON (see
-    @Volatile internal var compatMode: Boolean = false
-        private set
-
-    internal fun applyCompatMode(enabled: Boolean) {
-        if (compatMode == enabled) return
-        compatMode = enabled
-        log(
-            ProxyLogLevel.WARN,
-            "Compatibility switch ${if (enabled) "enabled" else "disabled"} " +
-                "(no behavioural effect since beta1.0.51: multi-port UDP source tracking and " +
-                "per-target precise replies are always on)"
-        )
     }
 
     /**
@@ -499,8 +486,6 @@ class ProxyServer internal constructor(
     internal fun awaitStarted(timeoutMs: Long = 5_000L): Boolean =
         startLatch.await(timeoutMs, TimeUnit.MILLISECONDS) && startFailure == null && listeningPort >= 0
 
-
-    internal fun localPort(): Int = listeningPort
 
     /** v1.4.4: current downstream-device roster for the host UI. */
     fun clientSnapshot(): List<ClientSnapshot> {
@@ -703,14 +688,16 @@ class ProxyServer internal constructor(
                     executor.execute {
                         val waited = awaitQuotaSlot(clientIp, config.quotaWaitMs)
                         if (waited == null) {
-                            admitClient(executor, client, clientIp, laneTag)
+                            // Already reserved by awaitQuotaSlot: take
+                            // ownership in THIS worker, no second submit.
+                            activeClientSockets.add(client)
+                            handleClient(client, clientIp, laneTag)
                         } else {
                             rejectClient(client, clientIp, waited)
                         }
                     }
                 } catch (error: RejectedExecutionException) {
-                    rejectedPoolSaturated.incrementAndGet()
-                    rejectClient(client, clientIp, "worker pool saturated", error)
+                    rejectPoolSaturated(client, clientIp, error)
                 }
             } else {
                 rejectClient(client, clientIp, rejectReason)
@@ -728,17 +715,17 @@ class ProxyServer internal constructor(
         } catch (error: RejectedExecutionException) {
             activeClientSockets.remove(client)
             releaseConnection(clientIp)
-            rejectedPoolSaturated.incrementAndGet()
-            rejectClient(client, clientIp, "worker pool saturated", error)
+            rejectPoolSaturated(client, clientIp, error)
         }
     }
 
-    /**
-     * v1.5.32: poll reserveConnection every 100ms for up to [waitMs].
-     * Returns null once a slot is reserved, or the final rejection reason.
-     * reserveConnection rolls its global counter back on every failure, so
-     * retrying never leaks counts.
-     */
+    private fun rejectPoolSaturated(
+        client: Socket, clientIp: String, error: RejectedExecutionException
+    ) {
+        rejectedPoolSaturated.incrementAndGet()
+        rejectClient(client, clientIp, "worker pool saturated", error)
+    }
+
     /**
      * v0.5.9: map a connect failure to the closest RFC 1928 reply code.
      * "All failures are refusals" misreported timeouts and DNS misses.
@@ -751,14 +738,10 @@ class ProxyServer internal constructor(
         else -> Socks5Parser.REPLY_GENERAL_FAILURE
     }
 
-    /** A failed *target* is normal traffic; a broken proxy service is not. */
-    private fun isOrdinaryTargetFailure(error: Exception): Boolean = when (error) {
-        is java.net.NoRouteToHostException,
-        is java.net.ConnectException,
-        is java.net.SocketTimeoutException,
-        is java.net.UnknownHostException -> true
-        else -> false
-    }
+    /** A failed *target* is normal traffic; a broken proxy service is not.
+     *  Derived from the REP mapping so the two can never drift apart. */
+    private fun isOrdinaryTargetFailure(error: Exception): Boolean =
+        mapConnectErrorToReply(error) != Socks5Parser.REPLY_GENERAL_FAILURE
 
     private fun awaitQuotaSlot(clientIp: String, waitMs: Long): String? {
         val deadline = elapsedRealtimeMs() + waitMs
@@ -829,7 +812,7 @@ class ProxyServer internal constructor(
         while (true) {
             val current = activeSessions.get()
             if (current >= config.maxTcpSessions) {
-                rejectedGlobalLimit.incrementAndGet()
+                quotaWaitAttempts.incrementAndGet()
                 return "global session limit reached"
             }
             if (activeSessions.compareAndSet(current, current + 1)) break
@@ -887,7 +870,7 @@ class ProxyServer internal constructor(
         if (!reserved) {
             activeSessions.decrementAndGet()
             activeConnections.decrementAndGet()
-            rejectedPerClientLimit.incrementAndGet()
+            quotaWaitAttempts.incrementAndGet()
             return "per-client connection limit reached"
         }
         return null
@@ -956,6 +939,13 @@ class ProxyServer internal constructor(
     }
 
     private fun rejectClient(client: Socket, clientIp: String, reason: String, error: Throwable? = null) {
+        // v0.6.6: one terminal reason per connection. Retrying reserveConnection
+        // inside awaitQuotaSlot only increments quotaWaitAttempts; a connection
+        // that eventually succeeds is never counted as a rejection.
+        when (reason) {
+            "global session limit reached" -> rejectedGlobalLimit.incrementAndGet()
+            "per-client connection limit reached" -> rejectedPerClientLimit.incrementAndGet()
+        }
         rejectedConnections.incrementAndGet()
         // forced RST to tun2socks ("connection was forcibly closed by the
         // be gone — never let this throw.
@@ -1058,31 +1048,45 @@ class ProxyServer internal constructor(
         client.soTimeout = config.socketPollIntervalMs
 
         var session: TcpSession? = null
+        // Stage tag travels with the exception so a local stop is never
+        // reported as "the target refused us" (review section 06).
+        var stage = "PRE_CONNECT"
         activeTargetSockets.add(target)
         try {
             if (!running.get()) throw SocketException("Proxy server is stopping")
+            stage = "TARGET_CONNECT"
             val connectStart = elapsedRealtimeMs()
             target.connect(InetSocketAddress(request.targetHost, request.targetPort), config.connectTimeoutMs)
             val connectMs = elapsedRealtimeMs() - connectStart
+            stage = "SESSION_SETUP"
             session = TcpSession(clientId, client, target)
             activeTcpSessions.add(session)
 
-            sendReply(output, Socks5Parser.REPLY_SUCCEEDED)
+            stage = "REPLY"
+            if (!sendReply(output, Socks5Parser.REPLY_SUCCEEDED)) {
+                log(ProxyLogLevel.WARN, "[$clientId] TCP success reply write failed; dropping session")
+                return  // finally closes session + target; no pump is started
+            }
             log(ProxyLogLevel.DEBUG, "[$clientId] TCP connected to ${request.targetHost}:${request.targetPort} in ${connectMs}ms")
+            stage = "STREAM"
             session.run(input, output)
         } catch (error: Exception) {
-            if (session == null) {
-                sendReply(output, mapConnectErrorToReply(error))
-            }
+            val targetFailure = stage == "TARGET_CONNECT" && running.get()
+            val reply = if (session == null) {
+                if (targetFailure) mapConnectErrorToReply(error)
+                else Socks5Parser.REPLY_GENERAL_FAILURE
+            } else null
+            if (reply != null) sendReply(output, reply)
             if (running.get()) {
                 // One unreachable destination is not a proxy outage. Keep
                 // target-side failures at diagnostic level; only unexpected
                 // errors stay at ERROR (protocol/service faults).
-                val level = if (isOrdinaryTargetFailure(error))
+                val level = if (targetFailure && isOrdinaryTargetFailure(error))
                     ProxyLogLevel.DEBUG else ProxyLogLevel.ERROR
                 log(
                     level,
-                    "[$clientId] TCP connection to ${request.targetHost}:${request.targetPort} failed (${error.javaClass.simpleName})",
+                    "[$clientId] TCP $stage to ${request.targetHost}:${request.targetPort} failed " +
+                        "(${error.javaClass.simpleName}, running=${running.get()}, REP=$reply)",
                     error
                 )
             }
@@ -1132,7 +1136,10 @@ class ProxyServer internal constructor(
             association = UdpAssociation(associationId, clientId, relaySocket, clientIp)
             udpAssociations[associationId] = association
 
-            sendReply(output, Socks5Parser.REPLY_SUCCEEDED, relaySocket.localPort, bndAddr)
+            if (!sendReply(output, Socks5Parser.REPLY_SUCCEEDED, relaySocket.localPort, bndAddr)) {
+                log(ProxyLogLevel.WARN, "[$clientId] UDP ASSOCIATE reply write failed; dropping association")
+                return  // finally closes the association; no relay is started
+            }
             log(
                 ProxyLogLevel.DEBUG,
                 "[$clientId] [compat] UDP ASSOCIATE reply port ${relaySocket.localPort}" +
@@ -1320,7 +1327,8 @@ class ProxyServer internal constructor(
             val payload = packet.data.copyOfRange(target.headerLength, packet.length)
             val targetAddress = InetAddress.getByName(target.targetHost)
             val key = "${targetAddress.hostAddress}:${target.targetPort}"
-            // beta1.0.51: ALWAYS record the target's source endpoint (replies
+            // Always record the target's source endpoint: replies must go
+            // back to the same source, one endpoint per target session.
             targetEndpoints[key] = fromEndpoint
             sendToTarget(key, payload, targetAddress, target.targetPort)
             lastActivity = elapsedRealtimeMs()
@@ -1357,9 +1365,6 @@ class ProxyServer internal constructor(
             // beta1.0.51: other source ports of the SAME client IP are ALWAYS
             // session by targetEndpoints — never a global endpoint overwrite.
             return true
-
-            log(ProxyLogLevel.WARN, "[$clientId] Dropped UDP packet from unexpected endpoint $incoming")
-            return false
         }
 
         private fun createTargetSocket(key: String): DatagramSocket {
@@ -1380,8 +1385,9 @@ class ProxyServer internal constructor(
         private fun startResponseListener(key: String, socket: DatagramSocket) {
             thread(name = "Proxy-UDP-Response-$associationId-${pipeSequence.incrementAndGet()}", isDaemon = true) {
                 val buffer = ByteArray(65_535)
-                // DNS/game reply was silently dropped. Now a timeout just loops;
-                // only CONSECUTIVE idle windows retire the socket, and any real
+                // A timeout no longer silently drops: the receive loop just
+                // continues, and only CONSECUTIVE idle windows retire the
+                // socket. Any real
                 var idleWindows = 0
                 try {
                     while (running.get() && open.get()) {
@@ -1449,11 +1455,14 @@ class ProxyServer internal constructor(
         replyCode: Int,
         bindPort: Int = 0,
         bindAddress: ByteArray? = null
-    ) {
-        try {
+    ): Boolean {
+        return try {
             output.write(Socks5Parser.buildReply(replyCode, bindPort, bindAddress))
             output.flush()
+            true
         } catch (_: Exception) {
+            replyWriteFailures.incrementAndGet()
+            false
         }
     }
 
@@ -1471,7 +1480,9 @@ class ProxyServer internal constructor(
                 "workers=${snapshot.executorActiveThreads}/${snapshot.executorPoolSize}, " +
                 "rejected=${snapshot.rejectedConnections}" +
                 " [global=${rejectedGlobalLimit.get()}, perClient=${rejectedPerClientLimit.get()}, " +
-                "pool=${rejectedPoolSaturated.get()}])"
+                "pool=${rejectedPoolSaturated.get()}, " +
+                "quota-wait-attempts=${quotaWaitAttempts.get()}, " +
+                "reply-write-fail=${replyWriteFailures.get()}])"
         )
     }
 

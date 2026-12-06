@@ -12,8 +12,8 @@ android {
         applicationId = "com.linkhelm.exp"
         minSdk = 24
         targetSdk = 35
-        versionCode = 91
-        versionName = "v0.6.0"
+        versionCode = 98
+        versionName = "v0.6.7"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -36,7 +36,11 @@ android {
     // app/build/outputs/apk/release/app-release-unsigned.apk
     buildTypes {
         release {
-            isMinifyEnabled = false
+            // v0.6.7 (review 05): R8 + resource shrinking. mapping.txt is
+            // produced under app/build/outputs/mapping/release for crash
+            // de-obfuscation; keep it out of the published source zip.
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -61,10 +65,7 @@ android {
 
 dependencies {
     implementation(libs.androidx.core.ktx)
-    implementation(libs.androidx.appcompat)
-    implementation(libs.material)
     implementation(libs.androidx.activity)
-    implementation(libs.androidx.constraintlayout)
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
@@ -80,8 +81,8 @@ dependencies {
     implementation(composeBom)
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")
-    implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.activity:activity-compose:1.8.2")
-    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.7.0")
+    // material-icons-extended stays for now: MainActivity uses 26 Icons.Default
+    // glyphs; R8 strips the other ~11k icon classes (review table 4 R1).
     implementation("androidx.compose.material:material-icons-extended")
 }

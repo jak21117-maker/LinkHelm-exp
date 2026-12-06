@@ -4,6 +4,11 @@ name: Build and Release
 # published as a draft release. Binaries never travel from a local machine:
 # only the source push crosses the wire; the heavy artifacts are built and
 # uploaded from GitHub's own network.
+#
+# v0.6.7 layout: tests and diagnostics are opt-in CMake options; the runtime
+# win64 bundle carries the product binary, the unified LinkHelmProbe.exe and
+# docs only — never test EXEs. If a release for the tag already exists (e.g.
+# the maintainer published it manually), the release job leaves it untouched.
 
 on:
   push:
@@ -72,45 +77,72 @@ jobs:
             mingw-w64-x86_64-cmake
             mingw-w64-x86_64-make
 
-      - name: Build product + test tools
+      - name: Build product + tests + probe
         shell: msys2 {0}
         run: |
           cmake -S . -B build -G "MinGW Makefiles" \
                 -DCMAKE_CXX_COMPILER=g++ \
-                -DCMAKE_MAKE_PROGRAM=mingw32-make
+                -DCMAKE_MAKE_PROGRAM=mingw32-make \
+                -DLH_BUILD_TESTS=ON -DLH_BUILD_DIAGNOSTICS=ON
           cmake --build build --parallel
 
-      # Cross-real-socket loopback assertions; no admin and no WinDivert needed.
-      # The driver layer itself is judged only by tests/driver_probe.exe on the
-      # target PC — never claimed here.
-      - name: Run self-test (17 assertions, no admin required)
+      # Cross-real-socket loopback assertions; no admin and no WinDivert driver
+      # load required (the helper DLL is loaded from windivert/ in the repo root).
+      # The driver layer itself is judged only by `LinkHelmProbe.exe driver` on
+      # the target PC — never claimed here.
+      - name: Run test gates (selftest 62 / relay policy 15 / mux 59)
         shell: msys2 {0}
         run: |
           ./build/exp_selftest.exe > selftest_output.txt || true
           cat selftest_output.txt
-          grep -q "17 passed, 0 failed" selftest_output.txt
+          grep -q "62 passed, 0 failed" selftest_output.txt
+          ./build/relay_policy_test.exe > relay_output.txt || true
+          cat relay_output.txt
+          grep -q "15 passed, 0 failed" relay_output.txt
+          ./build/mux_test.exe > mux_output.txt || true
+          cat mux_output.txt
+          grep -q "59 passed, 0 failed" mux_output.txt
 
-      - name: Package win64 zip
+      - name: Package win64 zip (product + probe + docs, NO test EXEs)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $tag = $env:GITHUB_REF_NAME
           $pkg = "LinkHelm-exp-$tag-win64"
-          New-Item -ItemType Directory -Force "$pkg/engine", "$pkg/tests", "$pkg/src" | Out-Null
+          New-Item -ItemType Directory -Force "$pkg/engine" | Out-Null
 
           Copy-Item build/LinkHelmExp.exe $pkg/
+          Copy-Item build/LinkHelmProbe.exe $pkg/
           Copy-Item windivert/WinDivert.dll, windivert/WinDivert64.sys $pkg/
           Copy-Item engine/linkhelm_ics.exe $pkg/engine/
-          Copy-Item CMakeLists.txt, sponsor_qr.png, THIRD_PARTY_NOTICES.md, LICENSE, SECURITY.md $pkg/
-          Copy-Item tests/exp_policy.ini.example $pkg/
-          Copy-Item selftest_output.txt $pkg/SELFTEST_RESULT.txt
+          Copy-Item CMakeLists.txt, LICENSE, README.md, README_zh.md, RELEASE_NOTES.md, `
+                    SECURITY.md, THIRD_PARTY_NOTICES.md, exp_policy.ini.example, `
+                    linkhelm_direct_exes.txt.example $pkg/
+
+          $probe = @"
+          LinkHelmProbe - unified diagnostics
+          ===================================
+
+            LinkHelmProbe.exe socks5   --phone <ip> --auth-file creds.txt
+            LinkHelmProbe.exe fast-ab  --phone <ip> --rounds 20 --auth-file creds.txt
+            LinkHelmProbe.exe health   --phone <ip> --auth-file creds.txt
+            LinkHelmProbe.exe driver   --phone <ip>   (Administrator only)
+            LinkHelmProbe.exe all      --phone <ip> [--include-driver]
+
+          Auth file: line 1 = account, line 2 = password. LH_PROBE_USER /
+          LH_PROBE_PASS are also accepted. SKIP is never a pass.
+          Exit: 0 all required PASS, 1 FAIL, 2 SKIP/insufficient, 3 bad args.
+          "@
+          Set-Content -Path "$pkg/PROBE_README.txt" -Value $probe -Encoding UTF8
           Set-Content -Path "$pkg/linkhelm.log" -Value "log file created here on first run" -Encoding ASCII -NoNewline
 
-          Copy-Item build/driver_probe.exe, build/socks5_probe.exe $pkg/tests/
-          Copy-Item tests/driver_probe.cpp, tests/exp_selftest.cpp, tests/socks5_probe.cpp, `
-                    tests/relay_policy_test.cpp, tests/fast_handshake_probe.cpp, tests/liveness_probe.cpp, `
-                    tests/egress_compare.ps1, tests/verify_baseline.ps1 $pkg/tests/
-          Copy-Item src/*.cpp, src/*.h $pkg/src/
+          $qa = @(
+            "LinkHelm-exp $tag PC QA record (GitHub runner build)",
+            (Get-Content selftest_output.txt | Select-Object -Last 1),
+            (Get-Content relay_output.txt | Select-Object -Last 1),
+            (Get-Content mux_output.txt | Select-Object -Last 1)
+          )
+          Set-Content -Path "$pkg/SELFTEST_RESULT.txt" -Value $qa -Encoding UTF8
 
           # BUILD_HASHES.txt: SHA-256 of every file except itself, backslash paths.
           Push-Location $pkg
@@ -148,16 +180,17 @@ jobs:
         run: sha256sum LinkHelm-exp-Android-*.apk LinkHelm-exp-*-win64.zip > SHA256SUMS.txt
 
       # Draft release — the maintainer reviews and publishes it manually from
-      # the GitHub UI after checking the artifacts.
+      # the GitHub UI after checking the artifacts. If a release for this tag
+      # already exists (e.g. published manually), it is left untouched.
       - name: Create the draft release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          FILES=("LinkHelm-exp-Android-${TAG}.apk" "LinkHelm-exp-${TAG}-win64.zip" "SHA256SUMS.txt")
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            gh release upload "$TAG" "${FILES[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+            echo "Release $TAG already exists; leaving its assets untouched."
           else
+            FILES=("LinkHelm-exp-Android-${TAG}.apk" "LinkHelm-exp-${TAG}-win64.zip" "SHA256SUMS.txt")
             gh release create "$TAG" "${FILES[@]}" \
               --title "LinkHelm-exp ${TAG}" \
               --notes-file RELEASE_NOTES.md \
