@@ -69,13 +69,74 @@ bool RunChild(const std::wstring& cmd, bool inherit_err, DWORD timeout_ms,
         TerminateProcess(pi.hProcess, 1);
         WaitForSingleObject(pi.hProcess, 1000);  // reap before reading the code
     }
-    DWORD code = 0;
-    GetExitCodeProcess(pi.hProcess, &code);
+    DWORD code = STILL_ACTIVE;
+    const bool got_code = GetExitCodeProcess(pi.hProcess, &code) != FALSE;
     CloseHandle(r);
     CloseHandle(pi.hProcess);
     if (out) *out = buf;
     if (exit_code) *exit_code = code;
-    return true;   // spawned; exit code + partial output tell the rest
+    return finished && got_code; // true only for a completed child; inspect exit code
 }
 
+
+// v1.0.0: moved verbatim from exp_engine.cpp (anonymous namespace) —
+// system-control concerns belong with the child executor.
+bool RunNetsh(const std::wstring& args) {
+    // Shared non-core executor (net_control.cpp): 8s bounded drain, the
+    // process is terminated on overrun so it cannot apply its change after
+    // we reported failure, and the exit code decides success.
+    DWORD code = 1;
+    if (!RunChild(L"netsh.exe " + args, false, 8000, nullptr, &code))
+        return false;
+    return code == 0;
+}
+
+// Reference: ProxyBridge Windows/src/ProxyBridge.c:1153-1215 (fw_ensure_thread).
+// Redirected connections reach the local listener as INBOUND traffic on the
+// app's original interface. Windows only auto-prompts for the Private profile,
+// so on a Public-classified adapter (Wi-Fi Direct / VPN often are) the
+// firewall silently drops the redirected SYN — the capture log looks normal
+// but the app times out. Best effort, elevation required, opt-in via
+// exp_policy.ini FirewallInboundAllow=1; the rule is scoped to this exe only.
+bool EnsureFirewallInboundRule(std::wstring* detail) {
+    BOOL elevated = FALSE;
+    HANDLE tok = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+        TOKEN_ELEVATION te{};
+        DWORD n = 0;
+        if (GetTokenInformation(tok, TokenElevation, &te, sizeof(te), &n))
+            elevated = te.TokenIsElevated != 0;
+        CloseHandle(tok);
+    }
+    if (!elevated) {
+        *detail = L"not elevated -> skipped (Public profile may drop inbound SYN)";
+        return false;
+    }
+    wchar_t exe[MAX_PATH]{};
+    DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) {
+        *detail = L"cannot resolve exe path";
+        return false;
+    }
+    unsigned h = 2166136261u;
+    for (const wchar_t* p = exe; *p; ++p) {
+        wchar_t c = *p;
+        if (c >= L'A' && c <= L'Z') c += 32;
+        h = (h ^ static_cast<unsigned>(c)) * 16777619u;
+    }
+    wchar_t name[96];
+    swprintf(name, 96, L"LinkHelm-exp relay %08x", h);
+    std::wstring rname(name);
+    if (RunNetsh(L"advfirewall firewall show rule name=\"" + rname + L"\"")) {
+        *detail = L"rule already exists";
+        return true;
+    }
+    bool ok = RunNetsh(
+        L"advfirewall firewall add rule name=\"" + rname +
+        L"\" dir=in action=allow program=\"" + std::wstring(exe) +
+        L"\" enable=yes profile=any description=\"LinkHelm-exp local relay "
+        L"inbound allow (all profiles)\"");
+    *detail = ok ? L"inbound allow rule added for all profiles" : L"add failed (check privileges/firewall service)";
+    return ok;
+}
 }  // namespace linkhelm

@@ -56,9 +56,18 @@ public:
 
     // Blocking until the data plane is up (or failed). Safe to call once;
     // further Start calls without Stop return false.
-    bool Start(const ExpConfig& cfg, std::wstring* error);
-    // Stops capture, closes all sessions, removes routes we added.
+    bool Start(const ExpConfig& cfg, std::wstring* error,
+               const std::atomic<bool>* cancel_start = nullptr);
+    // Explicit Stop is the only teardown owner; it closes admission, shuts
+    // down capture receive and drains sessions before closing the handle.
+    // Caller serializes Start/Stop; never call from a data-plane worker.
     void Stop();
+    // v0.7.4: true only when every budget proved zero and resources were
+    // released. The UI must not reset/destroy the engine or start a new
+    // generation while this is false (detached tasks still hold Impl state).
+    bool IsDrained() const;
+    // Only the serialized UI manager calls this, never the probe worker.
+    bool ConsumeLinkStopRequest();
 
 private:
     struct Impl;

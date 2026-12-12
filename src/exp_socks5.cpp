@@ -1,6 +1,7 @@
 // LinkHelm-exp — SOCKS5 client implementation. See exp_socks5.h.
 #include "exp_socks5.h"
 #include "dns_shared.h"
+#include "cancel_io.h"
 
 #include <ws2tcpip.h>
 
@@ -9,6 +10,19 @@
 #include <cstdio>
 #include <cstring>
 #include <vector>
+
+// v0.8.1: local definitions — mstcpip.h is not part of every MinGW profile.
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
+#ifndef SIO_KEEPALIVE_VALS
+#define SIO_KEEPALIVE_VALS _WSAIOW(IOC_VENDOR, 4)
+#endif
+struct LhTcpKeepaliveVals {
+    ULONG onoff;
+    ULONG keepalivetime;     // idle before the first probe (ms)
+    ULONG keepaliveinterval; // probe spacing (ms)
+};
 
 namespace linkhelm {
 
@@ -29,43 +43,26 @@ int ElapsedMs(std::chrono::steady_clock::time_point since) {
         std::chrono::steady_clock::now() - since).count());
 }
 
-// deadline is optional: when set, each blocking call is bounded by the
-// remaining budget so segmented replies cannot each wait a full timeout.
+// Exclusive handshake/DNS transaction owner temporarily uses nonblocking I/O.
+// Preserve the socket's configured budget when no explicit deadline was supplied.
+static cancel_io::Deadline SocketDeadline(SOCKET s,int option) {
+    DWORD ms=15000; int n=sizeof(ms);
+    if(getsockopt(s,SOL_SOCKET,option,reinterpret_cast<char*>(&ms),&n)!=0 || !ms) ms=15000;
+    return cancel_io::Clock::now()+std::chrono::milliseconds(ms);
+}
+static IoResult ConvertIo(cancel_io::Result r) {
+    using K=cancel_io::Kind;
+    return {r.kind==K::Ok?IoKind::Ok:r.kind==K::Eof?IoKind::Eof:
+            r.kind==K::Timeout?IoKind::Timeout:IoKind::Error,r.code,r.bytes};
+}
 IoResult RecvExact(SOCKET s, uint8_t* buf, int len,
                    std::chrono::steady_clock::time_point deadline = {}) {
-    IoResult r;
-    while (r.bytes < len) {
-        if (deadline != std::chrono::steady_clock::time_point{}) {
-            int remain = static_cast<int>(std::chrono::duration_cast<
-                std::chrono::milliseconds>(deadline -
-                std::chrono::steady_clock::now()).count());
-            if (remain <= 0) { r.kind = IoKind::Timeout; return r; }
-            DWORD tmo = static_cast<DWORD>(remain);
-            setsockopt(s, SOL_SOCKET, SO_RCVTIMEO,
-                       reinterpret_cast<const char*>(&tmo), sizeof(tmo));
-        }
-        int n = recv(s, reinterpret_cast<char*>(buf + r.bytes), len - r.bytes, 0);
-        if (n > 0) { r.bytes += n; continue; }
-        if (n == 0) { r.kind = IoKind::Eof; return r; }
-        r.wsa = WSAGetLastError();
-        r.kind = (r.wsa == WSAETIMEDOUT || r.wsa == WSAEWOULDBLOCK)
-                     ? IoKind::Timeout : IoKind::Error;
-        return r;
-    }
-    return r;
+    if(deadline==cancel_io::Deadline{}) deadline=SocketDeadline(s,SO_RCVTIMEO);
+    return ConvertIo(cancel_io::BlockingTransfer(s,reinterpret_cast<char*>(buf),len,false,deadline,cancel_io::current));
 }
-
 IoResult SendExact(SOCKET s, const uint8_t* buf, int len) {
-    IoResult r;
-    while (r.bytes < len) {
-        int n = send(s, reinterpret_cast<const char*>(buf + r.bytes), len - r.bytes, 0);
-        if (n > 0) { r.bytes += n; continue; }
-        if (n == 0) { r.kind = IoKind::Error; r.wsa = WSAECONNRESET; return r; }
-        r.wsa = WSAGetLastError();
-        r.kind = (r.wsa == WSAETIMEDOUT) ? IoKind::Timeout : IoKind::Error;
-        return r;
-    }
-    return r;
+    return ConvertIo(cancel_io::BlockingTransfer(s,const_cast<char*>(reinterpret_cast<const char*>(buf)),len,true,
+                     SocketDeadline(s,SO_SNDTIMEO),cancel_io::current));
 }
 
 // Thin bool wrapper kept for call sites that do not need the failure kind.
@@ -244,7 +241,10 @@ SOCKET DialWithTimeout(const std::string& phone_ip, uint16_t phone_port,
                        int timeout_ms, std::string* err,
                        int* elapsed_ms = nullptr,
                        uint32_t* local_ip_net = nullptr,
-                       ExpConnectFail* fail = nullptr) {
+                       ExpConnectFail* fail = nullptr, int* network_error = nullptr,
+                       uint16_t* local_port = nullptr) {
+    if (network_error) *network_error = 0;
+    if (local_port) *local_port = 0;
     auto t0 = std::chrono::steady_clock::now();
     auto ms_since = [&]() { return ElapsedMs(t0); };
     SOCKET s = INVALID_SOCKET;
@@ -255,6 +255,7 @@ SOCKET DialWithTimeout(const std::string& phone_ip, uint16_t phone_port,
         if (s != INVALID_SOCKET) closesocket(s);
         return INVALID_SOCKET;
     };
+    if (cancel_io::current.Stopped()) return fail_exit("TCP_CONNECT_CANCELLED");
     s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == INVALID_SOCKET) return fail_exit("socket() failed");
     u_long nb = 1;
@@ -268,37 +269,40 @@ SOCKET DialWithTimeout(const std::string& phone_ip, uint16_t phone_port,
         return fail_exit("TCP_CONNECT_FAILED (bad phone address)");
     if (connect(s, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == SOCKET_ERROR) {
         int e = WSAGetLastError();
-        if (e != WSAEWOULDBLOCK)
+        if (e != WSAEWOULDBLOCK) {
+            if (network_error) *network_error = e;
             return fail_exit("TCP_CONNECT_FAILED (WSA " + std::to_string(e) +
                              ") to " + phone_ip + ":" + std::to_string(phone_port));
-        fd_set w, x;
-        FD_ZERO(&w); FD_SET(s, &w);
-        FD_ZERO(&x); FD_SET(s, &x);
-        timeval tv{timeout_ms / 1000, (timeout_ms % 1000) * 1000};
-        int r = select(0, nullptr, &w, &x, &tv);
-        if (r == 0)
-            return fail_exit("SELECT_TIMEOUT (" + std::to_string(ms_since()) +
-                             "ms) to " + phone_ip + ":" + std::to_string(phone_port));
-        if (r == SOCKET_ERROR)
-            return fail_exit("SELECT_ERROR (WSA " +
-                             std::to_string(WSAGetLastError()) + ")");
+        }
+        const auto ready=cancel_io::Wait(s,true,t0+std::chrono::milliseconds(timeout_ms),cancel_io::current);
+        if (!ready.ok()) {
+            if (ready.kind==cancel_io::Kind::Cancelled) return fail_exit("TCP_CONNECT_CANCELLED");
+            if (network_error) *network_error=ready.code;
+            return fail_exit("TCP_CONNECT_WAIT_FAILED (WSA " + std::to_string(ready.code) +
+                             ", " + std::to_string(ms_since()) + "ms)");
+        }
         int so = 0, sl = sizeof(so);
         if (getsockopt(s, SOL_SOCKET, SO_ERROR,
                        reinterpret_cast<char*>(&so), &sl) != 0)
             so = WSAGetLastError();
-        if (FD_ISSET(s, &x) || so != 0)
+        if (so != 0) {
+            if (network_error) *network_error = so;
             return fail_exit("TCP_CONNECT_FAILED (WSA " + std::to_string(so) +
                              ", " + std::to_string(ms_since()) + "ms) to " +
                              phone_ip + ":" + std::to_string(phone_port));
+        }
     }
+    if (cancel_io::current.Stopped()) return fail_exit("TCP_CONNECT_CANCELLED");
     if (elapsed_ms) *elapsed_ms = ms_since();
     nb = 0;
-    ioctlsocket(s, FIONBIO, &nb);
-    if (local_ip_net) {
+    if (ioctlsocket(s, FIONBIO, &nb) == SOCKET_ERROR)
+        return fail_exit("TCP_CONNECT_FAILED (restore blocking WSA " + std::to_string(WSAGetLastError()) + ")");
+    if (local_ip_net || local_port) {
         sockaddr_in loc{};
         int ll = sizeof(loc);
-        *local_ip_net = (getsockname(s, reinterpret_cast<sockaddr*>(&loc), &ll) == 0)
-                            ? loc.sin_addr.s_addr : 0;
+        const bool known = getsockname(s, reinterpret_cast<sockaddr*>(&loc), &ll) == 0;
+        if (local_ip_net) *local_ip_net = known ? loc.sin_addr.s_addr : 0;
+        if (local_port) *local_port = known ? ntohs(loc.sin_port) : 0;
     }
     DWORD tmo = 15000;
     if (setsockopt(s, SOL_SOCKET, SO_RCVTIMEO,
@@ -343,17 +347,7 @@ bool ValidateAuthReply(const uint8_t ar[2], std::string* err,
     return true;
 }
 
-// Fast pipelines userpass unconditionally; serial may still see method 0x00.
-bool ValidateUserPassMethod(uint8_t ver, uint8_t method, std::string* err,
-                            ExpConnectFail* fail) {
-    if (ver != 0x05 || method != 0x02) {
-        if (err) *err = "server did not select userpass (0x" +
-                        std::to_string(method) + ")";
-        if (fail) *fail = ExpConnectFail::Auth;
-        return false;
-    }
-    return true;
-}
+// (v1.0.0: ValidateUserPassMethod served only the removed Fast path.)
 
 bool HandshakeAuth(SOCKET s, const ExpAuth& auth, std::string* err,
                    std::chrono::steady_clock::time_point deadline = {},
@@ -408,37 +402,26 @@ bool HandshakeAuth(SOCKET s, const ExpAuth& auth, std::string* err,
 
 }  // namespace
 
-bool ExpSendAll(SOCKET s, const uint8_t* buf, int len) {
-    return SendAll(s, buf, len);
+bool ExpSendAll(SOCKET s, const uint8_t* buf, int len, int* error) {
+    const auto result = SendExact(s, buf, len);
+    if (error) *error = result.wsa;
+    return result.ok();
 }
 
 bool ExpRecvAllUntil(SOCKET s, uint8_t* buf, int len,
-                     std::chrono::steady_clock::time_point deadline) {
-    int done = 0;
-    while (done < len) {
-        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
-            deadline - std::chrono::steady_clock::now()).count();
-        if (left <= 0) return false;
-        fd_set rd;
-        FD_ZERO(&rd);
-        FD_SET(s, &rd);
-        const long ms = static_cast<long>(std::min<int64_t>(left, 1000));
-        timeval tv{ms / 1000, (ms % 1000) * 1000};
-        const int n = select(0, &rd, nullptr, nullptr, &tv);
-        if (n <= 0) return false;
-        const int got = recv(s, reinterpret_cast<char*>(buf) + done, len - done, 0);
-        if (got <= 0) return false;
-        done += got;
-    }
-    return true;
+                     std::chrono::steady_clock::time_point deadline,
+                     deadline_io::Result* result, const std::atomic<bool>* running) {
+    const auto read = deadline_io::ReadExact(s, buf, len, deadline, running);
+    if (result) *result = read;
+    return read.ok();
 }
 
 SOCKET ExpSocks5DialAndAuth(const std::string& phone_ip, uint16_t phone_port,
                             const ExpAuth& auth, std::string* err,
                             int* tcp_ms, int* auth_ms, ExpConnectFail* fail,
-                            uint32_t* local_ip_net) {
+                            uint32_t* local_ip_net, uint16_t* local_port) {
     SOCKET s = DialWithTimeout(phone_ip, phone_port, 3000, err, tcp_ms,
-                               local_ip_net, fail);
+                               local_ip_net, fail, nullptr, local_port);
     if (s == INVALID_SOCKET) return INVALID_SOCKET;
     auto t_auth = std::chrono::steady_clock::now();
     if (!HandshakeAuth(s, auth, err, {}, fail)) {
@@ -493,11 +476,16 @@ bool ExpSocks5Liveness(const std::string& phone_ip, uint16_t phone_port,
                        const ExpAuth& auth, std::string* err,
                        LivenessStage* stage) {
     if (stage) *stage = LivenessStage::Ok;
-    SOCKET s = DialWithTimeout(phone_ip, phone_port, 3000, err);
+    int network_error = 0;
+    SOCKET s = DialWithTimeout(phone_ip, phone_port, 3000, err, nullptr, nullptr, nullptr, &network_error);
     if (s == INVALID_SOCKET) {
-        if (stage) *stage = LivenessStage::Lan;
+        const bool endpoint_unreachable = network_error == WSAETIMEDOUT ||
+            network_error == WSAENETUNREACH || network_error == WSAEHOSTUNREACH ||
+            network_error == WSAECONNREFUSED || network_error == WSAENETDOWN ||
+            network_error == WSAEHOSTDOWN;
+        if (stage) *stage = endpoint_unreachable ? LivenessStage::Lan : LivenessStage::Local;
         if (err) *err = "phone TCP:" + std::to_string(phone_port) +
-                        " unreachable (dial stage) - " + *err;
+                        (endpoint_unreachable ? " unreachable (dial stage) - " : " local dial/setup error - ") + *err;
         return false;
     }
     DWORD tmo = 4000;
@@ -547,7 +535,8 @@ SOCKET ExpSocks5TcpConnect(const std::string& phone_ip, uint16_t phone_port,
     // v0.6.6: the serial path uses the SAME dial+auth and CONNECT stages as
     // G0/liveness. One owner closes the socket on every early exit.
     SOCKET s = ExpSocks5DialAndAuth(phone_ip, phone_port, auth, err,
-                                    &tcp_ms, &auth_ms, fail, local_ip_net);
+                                    &tcp_ms, &auth_ms, fail, local_ip_net,
+                                    timing ? &timing->local_port : nullptr);
     if (s == INVALID_SOCKET) {
         FillTiming(timing, tcp_ms, -1, -1, ElapsedMs(t0));
         return INVALID_SOCKET;
@@ -560,81 +549,10 @@ SOCKET ExpSocks5TcpConnect(const std::string& phone_ip, uint16_t phone_port,
     return s;
 }
 
-SOCKET ExpSocks5TcpConnectFast(const std::string& phone_ip, uint16_t phone_port,
-                               const ExpAuth& auth, uint32_t dst_ip_net,
-                               uint16_t dst_port_net, std::string* err,
-                               ExpSocks5Timing* timing,
-                               uint32_t* local_ip_net,
-                               ExpConnectFail* fail) {
-    auto t0 = std::chrono::steady_clock::now();
-    if (fail) *fail = ExpConnectFail::None;
-    int tcp_ms = 0;
-    SOCKET s = DialWithTimeout(phone_ip, phone_port, 3000, err, &tcp_ms,
-                                local_ip_net, fail);
-    if (s == INVALID_SOCKET) {
-        FillTiming(timing, tcp_ms, -1, -1, tcp_ms);
-        return INVALID_SOCKET;
-    }
-    std::vector<uint8_t> userpass;
-    if (!BuildUserPassBytes(auth, &userpass, err)) {
-        if (fail) *fail = ExpConnectFail::Protocol;
-        closesocket(s);
-        FillTiming(timing, tcp_ms, -1, -1, ElapsedMs(t0));
-        return INVALID_SOCKET;
-    }
-    std::vector<uint8_t> wire;
-    wire.reserve(4 + userpass.size() + 10);
-    wire.push_back(0x05); wire.push_back(0x01); wire.push_back(0x02);
-    wire.insert(wire.end(), userpass.begin(), userpass.end());
-    uint8_t req[10];
-    BuildIpv4Request(req, 0x01, dst_ip_net, dst_port_net);
-    wire.insert(wire.end(), req, req + sizeof(req));
-    auto t_pipe = std::chrono::steady_clock::now();
-    if (!SendAll(s, wire.data(), static_cast<int>(wire.size()))) {
-        if (err) *err = "pipelined handshake send failed";
-        if (fail) *fail = ExpConnectFail::Io;
-        FillTiming(timing, tcp_ms, -1, -1, ElapsedMs(t0));
-        closesocket(s);
-        return INVALID_SOCKET;
-    }
-    auto deadline = t_pipe + std::chrono::milliseconds(kConnectReplyMs);
-    uint8_t msel[2];
-    IoResult io = RecvExact(s, msel, 2, deadline);
-    if (!io.ok()) {
-        if (err) *err = IoErrorText("GREETING_REPLY", io, ElapsedMs(t_pipe));
-        if (fail) *fail = ClassifyIoFailure(io);
-        FillTiming(timing, tcp_ms, ElapsedMs(t_pipe), -1, ElapsedMs(t0));
-        closesocket(s); return INVALID_SOCKET;
-    }
-    if (!ValidateUserPassMethod(msel[0], msel[1], err, fail)) {
-        FillTiming(timing, tcp_ms, ElapsedMs(t_pipe), -1, ElapsedMs(t0));
-        closesocket(s); return INVALID_SOCKET;
-    }
-    uint8_t ar[2];
-    io = RecvExact(s, ar, 2, deadline);
-    if (!io.ok()) {
-        if (err) *err = IoErrorText("AUTH_REPLY", io, ElapsedMs(t_pipe));
-        if (fail) *fail = ClassifyIoFailure(io);
-        FillTiming(timing, tcp_ms, ElapsedMs(t_pipe), -1, ElapsedMs(t0));
-        closesocket(s); return INVALID_SOCKET;
-    }
-    if (!ValidateAuthReply(ar, err, fail)) {
-        FillTiming(timing, tcp_ms, ElapsedMs(t_pipe), -1, ElapsedMs(t0));
-        closesocket(s); return INVALID_SOCKET;
-    }
-    int auth_ms = ElapsedMs(t_pipe);
-    ReplyRead rr = ReadSocksReply(s, deadline);
-    if (rr.verdict != ReplyVerdict::Ok) {
-        const std::string reply_error = ReplyErrorText("CONNECT_REPLY", rr, fail);
-        if (err) *err = reply_error;
-        FillTiming(timing, tcp_ms, auth_ms, ElapsedMs(t_pipe) - auth_ms,
-                   ElapsedMs(t0));
-        closesocket(s); return INVALID_SOCKET;
-    }
-    FillTiming(timing, tcp_ms, auth_ms, ElapsedMs(t_pipe) - auth_ms,
-               ElapsedMs(t0));
-    return s;
-}
+// (v1.0.0: ExpSocks5TcpConnectFast — the pipelined greeting+auth+CONNECT
+// handshake — removed with its production callers. The serial
+// ExpSocks5TcpConnect above is the only handshake implementation.)
+
 
 bool ExpSocks5UdpAssociate(const std::string& phone_ip, uint16_t phone_port,
                            const ExpAuth& auth, ExpUdpAssoc* out,
@@ -686,6 +604,26 @@ bool ExpSocks5UdpAssociate(const std::string& phone_ip, uint16_t phone_port,
         if (err) *err = "udp bind() failed";
         return false;
     }
+    // v0.8.1 (a): Windows turns an ICMP port-unreachable for an earlier
+    // sendto into WSAECONNRESET on the NEXT recvfrom; disable that so one
+    // stale datagram cannot abort a receive batch (the switch was declared
+    // in the engine since v0.5 but never wired to the relay socket).
+    {
+        BOOL connreset = FALSE;
+        DWORD bytes = 0;
+        WSAIoctl(udp, SIO_UDP_CONNRESET, &connreset, sizeof(connreset),
+                 nullptr, 0, &bytes, nullptr, nullptr);
+    }
+    // v0.8.1 (b): TCP keepalive on the association control link, so a
+    // silently dead phone aborts the socket (readable + EOF) within ~30 s
+    // instead of the next datagram being the first messenger of the loss
+    // (field log v0.8.0: "end=control-closed" discovered only on use).
+    {
+        LhTcpKeepaliveVals ka{1, 15000, 5000};
+        DWORD bytes = 0;
+        WSAIoctl(ctrl, SIO_KEEPALIVE_VALS, &ka, sizeof(ka),
+                 nullptr, 0, &bytes, nullptr, nullptr);
+    }
     out->ctrl = ctrl;
     out->udp = udp;
     out->relay_ip = rip;
@@ -698,7 +636,13 @@ bool ExpSocks5UdpSend(const ExpUdpAssoc& a, uint32_t dst_ip_net,
                       uint16_t dst_port_net, const uint8_t* payload, int len) {
     if (a.udp == INVALID_SOCKET || !payload || len <= 0 || len > 0x10000 - 10)
         return false;
-    std::vector<uint8_t> buf(10 + len);
+    // v1.0.0 (review W07): reusable per-thread send buffer instead of a
+    // heap allocation per datagram. Each UDP worker thread calls this
+    // serially, so thread-local storage is ownership-safe; resize within
+    // retained capacity does not allocate.
+    static thread_local std::vector<uint8_t> buf;
+    buf.resize(static_cast<size_t>(10 + len));
+    buf[0] = 0x00; buf[1] = 0x00;  // RSV
     buf[2] = 0x00;  // FRAG 0; fragments are not reassembled
     buf[3] = 0x01;  // ATYP IPv4
     std::memcpy(buf.data() + 4, &dst_ip_net, 4);
@@ -715,9 +659,13 @@ bool ExpSocks5UdpSend(const ExpUdpAssoc& a, uint32_t dst_ip_net,
 }
 
 int ExpSocks5UdpRecv(const ExpUdpAssoc& a, uint32_t* src_ip_net,
-                     uint16_t* src_port_net, uint8_t* buf, int buf_len) {
-    if (a.udp == INVALID_SOCKET) return -1;
-    std::vector<uint8_t> raw(buf_len + 10 + 262);
+                     uint16_t* src_port_net, uint8_t* buf, int buf_len, int* error) {
+    if (error) *error = 0;
+    if (a.udp == INVALID_SOCKET) { if (error) *error = WSAENOTSOCK; return -1; }
+    // v1.0.0 (review W07): reusable per-thread receive buffer (capacity is
+    // retained between datagrams; the payload copy out is unchanged).
+    static thread_local std::vector<uint8_t> raw;
+    raw.resize(static_cast<size_t>(buf_len) + 10 + 262);
     sockaddr_in from{};
     int fl = sizeof(from);
     int n = recvfrom(a.udp, reinterpret_cast<char*>(raw.data()),
@@ -726,36 +674,50 @@ int ExpSocks5UdpRecv(const ExpUdpAssoc& a, uint32_t* src_ip_net,
     if (n == SOCKET_ERROR) {
         int e = WSAGetLastError();
         if (e == WSAETIMEDOUT || e == WSAEWOULDBLOCK) return 0;
+        if (error) *error = e;
         return -1;
     }
     // Malformed / foreign datagrams are skipped, never fatal to the thread.
     if (n < 10) return -2;
     if (a.relay_ip != 0 && from.sin_addr.s_addr != a.relay_ip) return -3;
-    if (raw[2] != 0x00) return -4;
-    if (raw[3] != 0x01) return -5;
+    // v0.8.1: also require the relay's source port when the phone reported
+    // one — README's "validate relay endpoint" claim. A zero port (rare,
+    // unspecified replies) keeps the previous IP-only check.
+    if (a.relay_ip != 0 && a.relay_port != 0 &&
+        from.sin_port != a.relay_port)
+        return -3;
+    if (raw[0] != 0x00 || raw[1] != 0x00) return -4;  // RSV must be 0x0000
+    if (raw[2] != 0x00) return -4;                    // FRAG must be 0
+    if (raw[3] != 0x01) return -5;                    // ATYP IPv4 only
     std::memcpy(src_ip_net, raw.data() + 4, 4);
     std::memcpy(src_port_net, raw.data() + 8, 2);
     int plen = n - 10;
     if (plen <= 0) return -2;
-    if (plen > buf_len) plen = buf_len;
+    // v0.8.1: an oversize datagram is a bad frame — drop it, do not deliver
+    // a silently truncated payload to the relay as if it were complete.
+    if (plen > buf_len) return -2;
     std::memcpy(buf, raw.data() + 10, static_cast<size_t>(plen));
     return plen;
 }
 
-bool ExpSocks5UdpCtrlAlive(const ExpUdpAssoc& a) {
-    if (a.ctrl == INVALID_SOCKET) return false;
+bool ExpSocks5UdpCtrlAlive(const ExpUdpAssoc& a, int* error) {
+    if (error) *error = 0;
+    if (a.ctrl == INVALID_SOCKET) { if (error) *error = WSAENOTSOCK; return false; }
     fd_set rd;
     FD_ZERO(&rd);
     FD_SET(a.ctrl, &rd);
     timeval tv{0, 0};
     int r = select(0, &rd, nullptr, nullptr, &tv);
-    if (r == 0 || r == SOCKET_ERROR) return true;
+    if (r == 0) return true;
+    if (r == SOCKET_ERROR) { if(error)*error=WSAGetLastError(); return false; }
     char c = 0;
     int n = recv(a.ctrl, &c, 1, MSG_PEEK);
     if (n == 0) return false;
     if (n == SOCKET_ERROR) {
         int e = WSAGetLastError();
-        return (e == WSAETIMEDOUT || e == WSAEWOULDBLOCK);
+        const bool transient = e == WSAETIMEDOUT || e == WSAEWOULDBLOCK;
+        if (!transient && error) *error = e;
+        return transient;
     }
     return true;
 }

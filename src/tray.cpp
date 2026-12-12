@@ -9,18 +9,13 @@ namespace linkhelm {
 static HICON DrawBrandIcon(int S);
 
 // (rounded blue tile + white helmet circle + visor bar). No external file.
+// v0.8.1: the dead "transparent background" brush block (created, never
+// used, never deleted) was removed.
 static HICON DrawBrandIcon(int S) {
     HDC dc = GetDC(nullptr);
     HDC mem = CreateCompatibleDC(dc);
     HBITMAP bm = CreateCompatibleBitmap(dc, S, S);
     HGDIOBJ old = SelectObject(mem, bm);
-    // transparent background
-    {
-        HBRUSH bg = CreateSolidBrush(RGB(0, 0, 0));
-        RECT rAll{0, 0, S, S};
-        // draw nothing; alpha handled via mask below
-        (void)bg; (void)rAll;
-    }
     // blue rounded tile (RGB 37,99,235 like the py version), scaled
     double k = S / 64.0;
     HBRUSH blue = CreateSolidBrush(RGB(37, 99, 235));
@@ -65,12 +60,15 @@ Tray::Tray(HWND hwnd, HINSTANCE inst, const std::wstring& tip)
     nid_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid_.uCallbackMessage = kTrayMessage;
     HICON brand = MakeBrandIcon();
+    owns_icon_ = brand != nullptr;  // v0.8.1: only destroy what we created
     nid_.hIcon = brand ? brand : LoadIconW(nullptr, IDI_APPLICATION);
     wcsncpy_s(nid_.szTip, tip.c_str(), _TRUNCATE);
 }
 
 Tray::~Tray() {
     Remove();
+    // v0.8.1: the brand HICON was never destroyed before.
+    if (owns_icon_ && nid_.hIcon) { DestroyIcon(nid_.hIcon); nid_.hIcon = nullptr; }
     DeleteCriticalSection(&lock_);
 }
 
@@ -114,36 +112,54 @@ TrayAction Tray::Pump() {
     return a;
 }
 
+bool Tray::ShowMenu(POINT pt) {
+    HMENU menu = CreatePopupMenu();
+    if (lang_zh_) {
+        AppendMenuW(menu, MF_STRING, kMenuShow, L"\u663e\u793a\u7a97\u53e3");
+        AppendMenuW(menu, MF_STRING, kMenuHide, L"\u9690\u85cf\u5230\u6258\u76d8");
+        AppendMenuW(menu, MF_STRING, kMenuSettings, L"\u8bbe\u7f6e");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, kMenuQuit,
+                    L"\u9000\u51fa\u5e76\u6e05\u7406\u7f51\u7edc");
+    } else {
+        AppendMenuW(menu, MF_STRING, kMenuShow, L"Show Window");
+        AppendMenuW(menu, MF_STRING, kMenuHide, L"Hide to Tray");
+        AppendMenuW(menu, MF_STRING, kMenuSettings, L"Settings");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, kMenuQuit,
+                    L"Quit & Clean Up Network");
+    }
+    SetForegroundWindow(hwnd_);
+    TrackPopupMenu(menu, TPM_RIGHTALIGN | TPM_BOTTOMALIGN,
+                   pt.x, pt.y, 0, hwnd_, nullptr);
+    DestroyMenu(menu);
+    return true;
+}
+
 bool Tray::HandleIconMessage(UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == kTrayMessage) {
+        // v0.8.1: Install() sets NOTIFYICON_VERSION_4, and with v4 the shell
+        // delivers NIN_SELECT / NIN_KEYSELECT / WM_CONTEXTMENU (event code
+        // in LOWORD(lp), coords in wp) instead of the legacy mouse messages
+        // — the v0.8.0 switch only handled the legacy forms, so the tray
+        // menu never opened and a hidden window could not be restored.
+        // Handle BOTH protocols now.
         switch (LOWORD(lp)) {
-            case WM_LBUTTONDBLCLK:
+            case WM_LBUTTONDBLCLK:       // legacy (version 0)
+            case NIN_SELECT:             // v4: left click / activation
+            case NIN_KEYSELECT:          // v4: keyboard select
                 Push(TrayAction::ShowWindow);
                 return true;
-            case WM_RBUTTONUP: {
+            case WM_RBUTTONUP: {         // legacy (version 0)
                 POINT pt{};
                 GetCursorPos(&pt);
-                HMENU menu = CreatePopupMenu();
-                if (lang_zh_) {
-                    AppendMenuW(menu, MF_STRING, kMenuShow, L"\u663e\u793a\u7a97\u53e3");
-                    AppendMenuW(menu, MF_STRING, kMenuHide, L"\u9690\u85cf\u5230\u6258\u76d8");
-                    AppendMenuW(menu, MF_STRING, kMenuSettings, L"\u8bbe\u7f6e");
-                    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-                    AppendMenuW(menu, MF_STRING, kMenuQuit,
-                                L"\u9000\u51fa\u5e76\u6e05\u7406\u7f51\u7edc");
-                } else {
-                    AppendMenuW(menu, MF_STRING, kMenuShow, L"Show Window");
-                    AppendMenuW(menu, MF_STRING, kMenuHide, L"Hide to Tray");
-                    AppendMenuW(menu, MF_STRING, kMenuSettings, L"Settings");
-                    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-                    AppendMenuW(menu, MF_STRING, kMenuQuit,
-                                L"Quit & Clean Up Network");
-                }
-                SetForegroundWindow(hwnd_);
-                TrackPopupMenu(menu, TPM_RIGHTALIGN | TPM_BOTTOMALIGN,
-                               pt.x, pt.y, 0, hwnd_, nullptr);
-                DestroyMenu(menu);
-                return true;
+                return ShowMenu(pt);
+            }
+            case WM_CONTEXTMENU: {       // v4: right click, coords in wp
+                POINT pt{};
+                pt.x = static_cast<short>(LOWORD(wp));
+                pt.y = static_cast<short>(HIWORD(wp));
+                return ShowMenu(pt);
             }
             default:
                 return true;

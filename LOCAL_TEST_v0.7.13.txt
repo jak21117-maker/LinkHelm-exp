@@ -1,0 +1,111 @@
+FINAL LOCAL C++ BATCH, exit=0
+PASS health classification (10 checks)
+PASS advisory matrix (3240 cases)
+PASS verified IO window (5 checks)
+PASS gate / caps / release / negative counter (13 checks)
+PASS concurrent cap (12000 attempts, 400 slots)
+PASS concurrent close/release (100 rounds, 800 workers)
+PASS SessionLease move, exact-once release, owner transition, generation fence and scope exit
+PASS 12,000 lease acquisitions across three protocols, unique IDs, zero residue
+PASS 100 lease close/drain races, no late admission
+PASS endpoint loss: idle, auth/upstream, fresh I/O, duration, sleep gap and recovery
+PASS TCP phase census
+PASS UDP enqueue-during-flush / atomic READY handoff (100 rounds)
+PASS DNS and UDP terminal reason classification
+PASS bounded TCP terminal ring: FIFO, overflow, 800 concurrent events
+PASS independent 128-event dial ring, 800 concurrent events, explicit overwrite count
+PASS 100 real TCP pairs share one event loop; capacity rejection consumes no bytes
+PASS real 100-lane lease handoff and rejected offer release exactly once
+PASS 100/100 concurrent full-duplex streams, binary payloads, partial writes, EOF and half-close
+PASS failed handoff rejects before stream bytes; caller owns socket cleanup
+PASS single-flow RST does not stop other multiplexed sessions
+PASS explicit stop drains lane and rejects late handoff; no reconnect
+PASS same-lane restart: all counters reset and real TCP transfer succeeds
+PASS 400 pre-dial reservations balance across 4 lanes; 401st denied; idempotent return
+PASS 400 real TCP pairs distributed across four event loops; 401st rejected before I/O
+PASS real 400-pair pool lease handoff and rejected offer release exactly once
+PASS 400/400 admitted full-duplex streams (transfer batches), binary payloads, partial writes, EOF and half-close
+PASS failed handoff rejects before stream bytes; caller owns socket cleanup
+PASS single-flow RST does not stop other multiplexed sessions
+PASS explicit stop drains pool and rejects late handoff; no reconnect
+PASS same-pool restart: all counters reset and real TCP transfer succeeds
+PASS finishing callback retains scheduler capacity and original lease
+PASS stop signals both shards before joining delayed finalizer; no selection-lock deadlock
+PASS 400 idle TCP pairs cancelled; leases drained in 25 ms
+PASS stop blocks new generation until outstanding dial reservation returns
+PASS delayed DNS length at 1300 ms (1300ms reply)
+PASS fragmented DNS read with >1s inter-fragment delay
+PASS total deadline with partial reply (1499 ms, 1 byte)
+PASS partial reply then EOF, distinct from timeout
+PASS real socket reset, native error=104
+PASS silent pooled link bounded to 3000 ms; fresh reply fits remaining deadline
+PASS explicit stop cancels DNS receive at slice boundary (100 ms)
+PASS 22 silent TCP handshakes cancelled; leases drained in 79 ms; new generation admitted
+PASS fragmented handshake (>1s) preserved; blocking mode restored on Linux; real deadline 249 ms
+PASS blocked send cancellation under backpressure in 81 ms; partial bytes=65482
+PASS FIN half-close and reverse TCP payload preserved
+PASS cancellation token scopes and both flag polarities
+PASS 8000 concurrent log events; queue bounded, lost count exact, subsequent push works
+PASS ERR|HUP with zero SO_ERROR: 20/20 real TCP bidirectional FIN/data tests
+PASS persistent ambiguous event backoff, 20 synthetic events in 220ms, other flow preserved
+PASS grouped event counts, first/last, overwrite reporting and empty drain
+
+FINAL ANDROID/JVM BATCH, exit=0
+android/app/src/main/java/com/linkhelm/exp/ProxyServer.kt:1170:13: warning: the value '"TARGET_CONNECT"' assigned to 'var stage: String defined in com.linkhelm.exp.ProxyServer.handleTcpConnect' is never used
+            stage = "TARGET_CONNECT"
+            ^
+PASS auth rejection releases slot
+PASS four concurrent SOCKS5 TCP echo sessions
+PASS two UDP associations and shared 8-slot accounting
+PASS cap rejects new connection; existing TCP and UDP stay usable
+PASS TCP and UDP drain to zero
+PASS fresh SOCKS5 connection after drain
+PASS local I/O multiplexing: one Selector, four independent SOCKS5 streams
+PASS explicit host stop releases live slot
+PASS production 5 IO groups: 64 SOCKS5 sessions, 0 persistent dial workers, balanced loads and exact payloads
+PASS production Selector 1 MiB echo, delayed read, partial writes and TCP half-close
+PASS UDP source-specific reply routing and idle control lease release
+PASS production strong mode: 10 actual IO groups and 111 live sessions
+PASS live 10-to-5 resize: no established flow dropped; extra groups retire after drain
+PASS 63 live production sessions cancel; all IO workers and leases drained
+PASS 10 mixed TCP/UDP admission rounds (120 competing attempts, per-client cap 8; primary + secondary, all drain)
+PASS invalid port, injected timeout/no-route, real refusal, subsequent TCP recovery, cancelled target dial and one-shot generation
+PASS 20 immediate start/stop rounds, primary+secondary listener and worker drain
+PASS active HTTP CONNECT stop and 20 immediate HTTP start/stop rounds
+
+SANITIZER BATCH (three programs)
+=== ASan/UBSan coord_test ===
+PASS health classification (10 checks)
+PASS advisory matrix (3240 cases)
+PASS verified IO window (5 checks)
+PASS gate / caps / release / negative counter (13 checks)
+PASS concurrent cap (12000 attempts, 400 slots)
+PASS concurrent close/release (100 rounds, 800 workers)
+PASS SessionLease move, exact-once release, owner transition, generation fence and scope exit
+PASS 12,000 lease acquisitions across three protocols, unique IDs, zero residue
+PASS 100 lease close/drain races, no late admission
+PASS endpoint loss: idle, auth/upstream, fresh I/O, duration, sleep gap and recovery
+PASS TCP phase census
+PASS UDP enqueue-during-flush / atomic READY handoff (100 rounds)
+PASS DNS and UDP terminal reason classification
+PASS bounded TCP terminal ring: FIFO, overflow, 800 concurrent events
+PASS independent 128-event dial ring, 800 concurrent events, explicit overwrite count
+=== ASan/UBSan tcp_io_pool_test ===
+PASS 400 pre-dial reservations balance across 4 lanes; 401st denied; idempotent return
+PASS 400 real TCP pairs distributed across four event loops; 401st rejected before I/O
+PASS real 400-pair pool lease handoff and rejected offer release exactly once
+PASS 400/400 admitted full-duplex streams (transfer batches), binary payloads, partial writes, EOF and half-close
+PASS failed handoff rejects before stream bytes; caller owns socket cleanup
+PASS single-flow RST does not stop other multiplexed sessions
+PASS explicit stop drains pool and rejects late handoff; no reconnect
+PASS same-pool restart: all counters reset and real TCP transfer succeeds
+PASS finishing callback retains scheduler capacity and original lease
+PASS stop signals both shards before joining delayed finalizer; no selection-lock deadlock
+PASS 400 idle TCP pairs cancelled; leases drained in 19 ms
+PASS stop blocks new generation until outstanding dial reservation returns
+=== ASan/UBSan poll_event_test ===
+PASS ERR|HUP with zero SO_ERROR: 20/20 real TCP bidirectional FIN/data tests
+PASS persistent ambiguous event backoff, 20 synthetic events in 220ms, other flow preserved
+PASS_SANITIZERS
+
+TOTAL REGRESSION PASS lines: 68 (50 C++ + 18 JVM).

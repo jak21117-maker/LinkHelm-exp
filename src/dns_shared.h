@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstddef>
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -54,7 +55,7 @@ struct ProbeOutcome {
 // One asynchronous diagnostic entry point. Every candidate shares the same
 // query builder and matcher; packets from other endpoints are discarded.
 ProbeOutcome ProbeUdp(const std::vector<std::string>& servers, uint16_t id,
-                      int total_timeout_ms);
+                      int total_timeout_ms, const std::atomic<bool>* cancel = nullptr);
 
 }  // namespace dns
 }  // namespace linkhelm

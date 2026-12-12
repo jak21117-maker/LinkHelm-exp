@@ -5,4 +5,8 @@
 -->
 <full-backup-content>
     <exclude domain="sharedpref" path="linkhelm_prefs.xml"/>
+    <!-- v0.8.1: the VPN service writes the same SOCKS5 credentials in
+         plaintext into files/linkhelm_lwip.yml — exclude it too, otherwise
+         the prefs exclusion is bypassed by the file domain. -->
+    <exclude domain="file" path="linkhelm_lwip.yml"/>
 </full-backup-content>

@@ -12,8 +12,8 @@ android {
         applicationId = "com.linkhelm.exp"
         minSdk = 24
         targetSdk = 35
-        versionCode = 98
-        versionName = "v0.6.7"
+        versionCode = 124
+        versionName = "v1.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

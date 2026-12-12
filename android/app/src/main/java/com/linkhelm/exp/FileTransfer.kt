@@ -540,7 +540,10 @@ internal class FileTransferServer(
             Log.i("FileTransfer", "Received $name ($size bytes) -> $published")
         } catch (error: Exception) {
             runCatching {
-                client.getOutputStream()?.let { writeLine(BufferedOutputStream(it), "FAIL ${error.message ?: "error"}") }
+                // v0.8.1: fixed error code only — exception messages often
+                // carry local paths (/data/user/0/...) which must not be
+                // shipped to the peer. Details stay in the log below.
+                client.getOutputStream()?.let { writeLine(BufferedOutputStream(it), "FAIL transfer_error") }
             }
             val resumeHint =
                 if (keepPart && error.message?.contains("mid-file", true) == true)

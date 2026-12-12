@@ -1,0 +1,100 @@
+=== v0.7.10 final portable regression ===
+PASS health classification (10 checks)
+PASS advisory matrix (3240 cases)
+PASS verified IO window (5 checks)
+PASS gate / caps / release / negative counter (13 checks)
+PASS concurrent cap (12000 attempts, 400 slots)
+PASS concurrent close/release (100 rounds, 800 workers)
+PASS SessionLease move, exact-once release, owner transition, generation fence and scope exit
+PASS 12,000 lease acquisitions across three protocols, unique IDs, zero residue
+PASS 100 lease close/drain races, no late admission
+PASS endpoint loss: idle, auth/upstream, fresh I/O, duration, sleep gap and recovery
+PASS TCP phase census
+PASS UDP enqueue-during-flush / atomic READY handoff (100 rounds)
+PASS first TCP fault retained; normal EOF and explicit stop separate
+PASS DNS and UDP terminal reason classification
+PASS bounded TCP terminal ring: FIFO, overflow, 800 concurrent events
+PASS independent 128-event dial ring, 800 concurrent events, explicit overwrite count
+PASS 32 real TCP pairs share one event loop; capacity bypass preserves socket
+PASS real 32-lane lease handoff and full-cap fallback release exactly once
+PASS 32/32 concurrent full-duplex streams, binary payloads, partial writes, EOF and half-close
+PASS failed handoff restores old blocking path before stream bytes
+PASS single-flow RST does not stop other multiplexed sessions
+PASS explicit stop drains lane and rejects late handoff; no reconnect
+PASS same-lane restart: all counters reset and real TCP transfer succeeds
+PASS delayed DNS length at 1301 ms (1300ms reply)
+PASS fragmented DNS read with >1s inter-fragment delay
+PASS total deadline with partial reply (1499 ms, 1 byte)
+PASS partial reply then EOF, distinct from timeout
+PASS real socket reset, native error=104
+PASS silent pooled link bounded to 3001 ms; fresh reply fits remaining deadline
+PASS explicit stop cancels DNS receive at slice boundary (201 ms)
+PASS 22 silent TCP handshakes cancelled; leases drained in 79 ms; new generation admitted
+PASS fragmented handshake (>1s) preserved; blocking mode restored on Linux; real deadline 249 ms
+PASS blocked send cancellation under backpressure in 80 ms; partial bytes=65482
+PASS FIN half-close and reverse TCP payload preserved
+PASS cancellation token scopes and both flag polarities
+PASS 8000 concurrent log events; queue bounded, lost count exact, subsequent push works
+android/app/src/main/java/com/linkhelm/exp/HttpProxyServer.kt:252:36: warning: parameter 'client' is never used
+    private fun handlePlainRequest(client: Socket, reader: InputStream, out: OutputStream, requestLine: String): Boolean {
+                                   ^
+android/app/src/main/java/com/linkhelm/exp/ProxyServer.kt:1153:13: warning: the value '"TARGET_CONNECT"' assigned to 'var stage: String defined in com.linkhelm.exp.ProxyServer.handleTcpConnect' is never used
+            stage = "TARGET_CONNECT"
+            ^
+PASS auth rejection releases slot
+PASS four concurrent SOCKS5 TCP echo sessions
+PASS two UDP associations and shared 8-slot accounting
+PASS cap rejects new connection; existing TCP and UDP stay usable
+PASS TCP and UDP drain to zero
+PASS fresh SOCKS5 connection after drain
+PASS local I/O multiplexing: one Selector, four independent SOCKS5 streams
+PASS explicit host stop releases live slot
+PASS 10 mixed TCP/UDP admission rounds (120 competing attempts, per-client cap 8; primary + secondary, all drain)
+PASS invalid port, injected timeout/no-route, real refusal, subsequent TCP recovery, cancelled target dial and one-shot generation
+PASS 20 immediate start/stop rounds, primary+secondary listener and worker drain
+PASS active HTTP CONNECT stop and 20 immediate HTTP start/stop rounds
+
+Exit status: 0
+
+=== v0.7.10 sanitizer regression ===
+=== coord_test ASan/UBSan ===
+PASS health classification (10 checks)
+PASS advisory matrix (3240 cases)
+PASS verified IO window (5 checks)
+PASS gate / caps / release / negative counter (13 checks)
+PASS concurrent cap (12000 attempts, 400 slots)
+PASS concurrent close/release (100 rounds, 800 workers)
+PASS SessionLease move, exact-once release, owner transition, generation fence and scope exit
+PASS 12,000 lease acquisitions across three protocols, unique IDs, zero residue
+PASS 100 lease close/drain races, no late admission
+PASS endpoint loss: idle, auth/upstream, fresh I/O, duration, sleep gap and recovery
+PASS TCP phase census
+PASS UDP enqueue-during-flush / atomic READY handoff (100 rounds)
+PASS first TCP fault retained; normal EOF and explicit stop separate
+PASS DNS and UDP terminal reason classification
+PASS bounded TCP terminal ring: FIFO, overflow, 800 concurrent events
+PASS independent 128-event dial ring, 800 concurrent events, explicit overwrite count
+=== tcp_io_lane_test ASan/UBSan ===
+PASS 32 real TCP pairs share one event loop; capacity bypass preserves socket
+PASS real 32-lane lease handoff and full-cap fallback release exactly once
+PASS 32/32 concurrent full-duplex streams, binary payloads, partial writes, EOF and half-close
+PASS failed handoff restores old blocking path before stream bytes
+PASS single-flow RST does not stop other multiplexed sessions
+PASS explicit stop drains lane and rejects late handoff; no reconnect
+PASS same-lane restart: all counters reset and real TCP transfer succeeds
+=== deadline_recv_test ASan/UBSan ===
+PASS delayed DNS length at 1300 ms (1300ms reply)
+PASS fragmented DNS read with >1s inter-fragment delay
+PASS total deadline with partial reply (1500 ms, 1 byte)
+PASS partial reply then EOF, distinct from timeout
+PASS real socket reset, native error=104
+PASS silent pooled link bounded to 3000 ms; fresh reply fits remaining deadline
+PASS explicit stop cancels DNS receive at slice boundary (103 ms)
+=== cancel_io_test ASan/UBSan ===
+PASS 22 silent TCP handshakes cancelled; leases drained in 77 ms; new generation admitted
+PASS fragmented handshake (>1s) preserved; blocking mode restored on Linux; real deadline 249 ms
+PASS blocked send cancellation under backpressure in 83 ms; partial bytes=65482
+PASS FIN half-close and reverse TCP payload preserved
+PASS cancellation token scopes and both flag polarities
+PASS 8000 concurrent log events; queue bounded, lost count exact, subsequent push works
+PASS_SANITIZERS

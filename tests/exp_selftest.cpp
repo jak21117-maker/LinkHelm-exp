@@ -351,12 +351,19 @@ static std::string RunSession(uint16_t dst_port, uint32_t dst_ip,
     if (app != INVALID_SOCKET && accepted != INVALID_SOCKET) {
         auto sess = std::make_shared<TcpSession>();
         sess->client.store(accepted);
-        static std::atomic<int> budget{0};
+        static coord::SessionCoordinator budget_coord;
+        static const bool budget_opened=budget_coord.Open(1);
+        (void)budget_opened;
+        const auto& budget=budget_coord.Slots(coord::Protocol::Tcp);
         static TcpRegistry reg;
         static std::atomic<bool> stop_flag{true};
         static auto stats = std::make_shared<EngineStats>();
         static auto logfn = [](const std::wstring&) {};
-        budget.fetch_add(1);  // 0.5.6: slot released by SessionFinalize param
+        sess->lease=budget_coord.Acquire(coord::Protocol::Tcp,relay::kTcpSessionCap);
+        static tcpio::Pool budget_coord_pool;
+        static const bool budget_coord_io_started=budget_coord_pool.Start();
+        (void)budget_coord_io_started;
+        sess->reservation_pool=&budget_coord_pool; sess->io_ticket=budget_coord_pool.Reserve();
         {
             std::lock_guard<std::mutex> lk(reg.mtx);
             reg.live.push_back(sess);
@@ -368,7 +375,8 @@ static std::string RunSession(uint16_t dst_port, uint32_t dst_ip,
         ne.flow_id = 77;
         std::thread(TcpWorker, sess, ne, std::string("127.0.0.1"),
                     kPhonePort, auth, (uint64_t)77, logfn, &reg, stats,
-                    &stop_flag, &budget).detach();
+                    &stop_flag,
+                    &budget_coord_pool, static_cast<std::atomic<uint64_t>*>(nullptr)).detach();
         const char* req = "GET / HTTP/1.0\r\nHost: www.baidu.com\r\n"
                           "Connection: close\r\n\r\n";
         SendAllT(app, req, (int)strlen(req));
@@ -410,12 +418,19 @@ static bool RunBulkLoopback(size_t total, const ExpAuth& auth,
     if (ok) {
         auto sess = std::make_shared<TcpSession>();
         sess->client.store(accepted);
-        static std::atomic<int> bulk_budget{0};
+        static coord::SessionCoordinator bulk_budget_coord;
+        static const bool bulk_budget_opened=bulk_budget_coord.Open(1);
+        (void)bulk_budget_opened;
+        const auto& bulk_budget=bulk_budget_coord.Slots(coord::Protocol::Tcp);
         static TcpRegistry bulk_reg;
         static std::atomic<bool> bulk_stop{true};
         static auto bulk_stats = std::make_shared<EngineStats>();
         static auto bulk_log = [](const std::wstring&) {};
-        bulk_budget.fetch_add(1);  // 0.5.6: slot released by SessionFinalize param
+        sess->lease=bulk_budget_coord.Acquire(coord::Protocol::Tcp,relay::kTcpSessionCap);
+        static tcpio::Pool bulk_budget_coord_pool;
+        static const bool bulk_budget_coord_io_started=bulk_budget_coord_pool.Start();
+        (void)bulk_budget_coord_io_started;
+        sess->reservation_pool=&bulk_budget_coord_pool; sess->io_ticket=bulk_budget_coord_pool.Reserve();
         {
             std::lock_guard<std::mutex> lk(bulk_reg.mtx);
             bulk_reg.live.push_back(sess);
@@ -428,7 +443,7 @@ static bool RunBulkLoopback(size_t total, const ExpAuth& auth,
         std::thread(TcpWorker, sess, ne, std::string("127.0.0.1"),
                     kPhonePort, auth, (uint64_t)78, bulk_log,
                     &bulk_reg, bulk_stats, &bulk_stop,
-                    &bulk_budget).detach();
+                    &bulk_budget_coord_pool, static_cast<std::atomic<uint64_t>*>(nullptr)).detach();
 
         auto t0 = std::chrono::steady_clock::now();
         uint32_t rng = 0x12345678u;
@@ -1097,7 +1112,10 @@ int main(int argc, char** argv) {
         if (app != INVALID_SOCKET && accepted != INVALID_SOCKET) {
             auto sess = std::make_shared<TcpSession>();
             sess->client.store(accepted);
-            static std::atomic<int> inv_budget{0};
+            static coord::SessionCoordinator inv_budget_coord;
+            static const bool inv_budget_opened=inv_budget_coord.Open(1);
+            (void)inv_budget_opened;
+            const auto& inv_budget=inv_budget_coord.Slots(coord::Protocol::Tcp);
             static TcpRegistry inv_reg;
             static std::atomic<bool> inv_running{true};
             static auto inv_stats = std::make_shared<EngineStats>();
@@ -1106,7 +1124,11 @@ int main(int argc, char** argv) {
             const uint64_t fail0 = inv_stats->socks_fail.load();
             const uint64_t cancel0 = inv_stats->dial_cancel.load();
             const uint64_t invalid0 = inv_stats->fail_reply_invalid.load();
-            inv_budget.fetch_add(1);
+            sess->lease=inv_budget_coord.Acquire(coord::Protocol::Tcp,relay::kTcpSessionCap);
+        static tcpio::Pool inv_budget_coord_pool;
+        static const bool inv_budget_coord_io_started=inv_budget_coord_pool.Start();
+        (void)inv_budget_coord_io_started;
+        sess->reservation_pool=&inv_budget_coord_pool; sess->io_ticket=inv_budget_coord_pool.Reserve();
             { std::lock_guard<std::mutex> lk(inv_reg.mtx);
               inv_reg.live.push_back(sess); }
             NatEntry ne{};
@@ -1116,7 +1138,8 @@ int main(int argc, char** argv) {
             ne.flow_id = 99;
             std::thread(TcpWorker, sess, ne, std::string("127.0.0.1"),
                         kPhonePort, auth, (uint64_t)99, inv_log, &inv_reg,
-                        inv_stats, &inv_running, &inv_budget).detach();
+                        inv_stats, &inv_running,
+                        &inv_budget_coord_pool, static_cast<std::atomic<uint64_t>*>(nullptr)).detach();
             worker_started = true;
             for (int i = 0; i < 100 && inv_budget.load() > 0; ++i) Sleep(50);
             const uint64_t d_ok = inv_stats->socks_ok.load() - ok0;
@@ -1157,35 +1180,31 @@ int main(int argc, char** argv) {
         if (s != INVALID_SOCKET) closesocket(s);
     }
 
-    // 20. v0.6.4: RFC1929 version 0x01 is checked in BOTH serial and Fast.
-    for (int fast = 0; fast < 2; ++fast) {
+    // 20. v0.6.4: RFC1929 version 0x01 is checked in the serial handshake.
+    // (v1.0.0: the pipelined/Fast path was removed with its production
+    // callers — the serial handshake is the only data path.)
+    {
         const ExpAuth bad{"badver", "p"};
         std::string err;
         ExpConnectFail got = ExpConnectFail::None;
-        SOCKET s = fast
-            ? ExpSocks5TcpConnectFast("127.0.0.1", kPhonePort, bad,
-                  inet_addr("203.0.113.7"), htons(53), &err, nullptr, nullptr, &got)
-            : ExpSocks5TcpConnect("127.0.0.1", kPhonePort, bad,
-                  inet_addr("203.0.113.7"), htons(53), &err, nullptr, nullptr, &got);
+        SOCKET s = ExpSocks5TcpConnect("127.0.0.1", kPhonePort, bad,
+              inet_addr("203.0.113.7"), htons(53), &err, nullptr, nullptr, &got);
         Check(s == INVALID_SOCKET && got == ExpConnectFail::Auth &&
                   err.find("RFC1929") != std::string::npos,
-              fast ? "Fast rejects bad auth version" : "Serial rejects bad auth version",
+              "Serial rejects bad auth version",
               std::string("reason=") + std::to_string((int)got) + " err=" + err);
         if (s != INVALID_SOCKET) closesocket(s);
     }
 
     // 21. v0.6.4: a reset during auth is I/O, not EOF or "auth rejected".
-    for (int fast = 0; fast < 2; ++fast) {
+    {
         const ExpAuth bad{"rst", "p"};
         std::string err;
         ExpConnectFail got = ExpConnectFail::None;
-        SOCKET s = fast
-            ? ExpSocks5TcpConnectFast("127.0.0.1", kPhonePort, bad,
-                  inet_addr("203.0.113.7"), htons(53), &err, nullptr, nullptr, &got)
-            : ExpSocks5TcpConnect("127.0.0.1", kPhonePort, bad,
-                  inet_addr("203.0.113.7"), htons(53), &err, nullptr, nullptr, &got);
+        SOCKET s = ExpSocks5TcpConnect("127.0.0.1", kPhonePort, bad,
+              inet_addr("203.0.113.7"), htons(53), &err, nullptr, nullptr, &got);
         Check(s == INVALID_SOCKET && got == ExpConnectFail::Io,
-              fast ? "Fast classifies auth RST as I/O" : "Serial classifies auth RST as I/O",
+              "Serial classifies auth RST as I/O",
               std::string("reason=") + std::to_string((int)got) + " err=" + err);
         if (s != INVALID_SOCKET) closesocket(s);
     }

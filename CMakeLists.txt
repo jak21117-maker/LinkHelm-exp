@@ -23,19 +23,20 @@ if(NOT CMAKE_CXX_COMPILER)
 endif()
 
 # ---------------------------------------------------------------------------
-# Production engine. LH-Mux/1 is compiled into the product as a protocol
-# foundation, but TransportMode defaults to legacy and no data plane is
-# switched until the dual-platform QUIC POC passes (review stages C/D).
+# Production engine. v0.7.1: LH-Mux is fully removed; SOCKS5 is the only
+# data plane. LinkCoord is a header-only pure classifier (link_coord.h);
+# link_coord.cpp no longer exists.
 # ---------------------------------------------------------------------------
 add_executable(LinkHelmExp WIN32
     src/app_main.cpp
     src/net_control.cpp
     src/tray.cpp
+    src/log_writer.cpp
+    src/textconv.cpp
+    src/textconv.cpp
     src/file_transfer.cpp
     src/exp_socks5.cpp
     src/exp_engine.cpp
-    src/lh_mux.cpp
-    src/lh_mux_net.cpp
 )
 target_include_directories(LinkHelmExp PRIVATE src windivert)
 target_compile_definitions(LinkHelmExp PRIVATE
@@ -65,7 +66,7 @@ install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/engine/" DESTINATION engine
         FILES_MATCHING PATTERN "linkhelm_ics.exe")
 
 # ---------------------------------------------------------------------------
-# Diagnostics: ONE LinkHelmProbe.exe with socks5 / fast-ab / health / driver
+# Diagnostics: ONE LinkHelmProbe.exe with socks5 / health / driver
 # subcommands. Results stay separate; SKIP never counts as a pass.
 # ---------------------------------------------------------------------------
 if(LH_BUILD_DIAGNOSTICS)
@@ -73,7 +74,6 @@ if(LH_BUILD_DIAGNOSTICS)
         tools/probe_main.cpp
         tools/probe_common.cpp
         tools/probe_socks5.cpp
-        tools/probe_fast_ab.cpp
         tools/probe_health.cpp
         tools/probe_driver.cpp
         src/exp_socks5.cpp
@@ -93,12 +93,24 @@ endif()
 # ---------------------------------------------------------------------------
 if(LH_BUILD_TESTS)
     add_executable(exp_selftest
-        tests/exp_selftest.cpp src/exp_socks5.cpp src/net_control.cpp src/lh_mux.cpp src/lh_mux_net.cpp)
+        tests/exp_selftest.cpp src/exp_socks5.cpp src/net_control.cpp src/textconv.cpp)
     add_executable(relay_policy_test
-        tests/relay_policy_test.cpp src/exp_socks5.cpp src/net_control.cpp src/lh_mux.cpp src/lh_mux_net.cpp)
-    add_executable(mux_test tests/mux_test.cpp src/lh_mux.cpp src/lh_mux_net.cpp)
-    add_executable(mux_e2e_test tests/mux_e2e_test.cpp src/lh_mux.cpp src/lh_mux_net.cpp)
-    foreach(t exp_selftest relay_policy_test mux_test mux_e2e_test)
+        tests/relay_policy_test.cpp src/exp_socks5.cpp src/net_control.cpp src/textconv.cpp)
+    add_executable(coord_test tests/coord_test.cpp)
+    add_executable(tcp_io_lane_test tests/tcp_io_lane_test.cpp)
+    add_executable(event_groups_test tests/event_groups_test.cpp)
+    target_compile_options(event_groups_test PRIVATE -UNDEBUG)
+    add_executable(tcp_io_pool_test tests/tcp_io_pool_test.cpp)
+    target_compile_options(tcp_io_pool_test PRIVATE -UNDEBUG)
+    add_executable(deadline_recv_test tests/deadline_recv_test.cpp)
+    add_executable(cancel_io_test tests/cancel_io_test.cpp)
+    add_executable(file_transfer_test tests/file_transfer_test.cpp src/file_transfer.cpp src/textconv.cpp)
+    target_compile_options(cancel_io_test PRIVATE -UNDEBUG)
+    # Assertions in these test executables include the actual socket operations.
+    target_compile_options(coord_test PRIVATE -UNDEBUG)
+    target_compile_options(tcp_io_lane_test PRIVATE -UNDEBUG)
+    target_compile_options(deadline_recv_test PRIVATE -UNDEBUG)
+    foreach(t exp_selftest relay_policy_test coord_test tcp_io_lane_test tcp_io_pool_test deadline_recv_test cancel_io_test event_groups_test)
         target_include_directories(${t} PRIVATE src windivert)
         target_compile_definitions(${t} PRIVATE
             UNICODE _UNICODE _WIN32_WINNT=0x0601 WIN32_LEAN_AND_MEAN NOMINMAX)

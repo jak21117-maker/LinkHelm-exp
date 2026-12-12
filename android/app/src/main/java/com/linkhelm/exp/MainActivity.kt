@@ -864,8 +864,10 @@ class MainActivity : ComponentActivity(), WifiP2pManager.ConnectionInfoListener 
                                     )
                                     // beta1.0.3: keep the description short —
                                     // more sessions for many devices, more battery.
+                                    // v0.8.1: 5/10 was stale — NioRelayPool has
+                                    // been 10 groups normal / 20 turbo since v0.7.13.
                                     Text(
-                                        L10n.tr("Raises the session cap for multiple devices (uses more battery)", "提升多设备场景的会话数上限（更耗电）"),
+                                        L10n.tr("10 IO groups normally, 20 in turbo (uses more battery)", "普通 10 组 IO，强力 20 组（更耗电）"),
                                         fontSize = 11.sp,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -875,7 +877,7 @@ class MainActivity : ComponentActivity(), WifiP2pManager.ConnectionInfoListener 
                                         android.app.AlertDialog.Builder(ctxForTurbo)
                                             .setTitle(L10n.tr("Enable turbo mode?", "开启强力模式？"))
                                             .setMessage(
-                                                L10n.tr("Raises the session cap to improve stability when several devices share the connection, but uses more battery.\n\nTakes effect immediately; no sharing restart needed.", "提升会话数上限，多台设备同时使用更稳定，但更耗电。\n\n改动立即生效，无需重启分享。")
+                                                L10n.tr("Raises IO groups from 10 to 20 and the shared session cap for multiple devices; uses more battery.\n\nTakes effect immediately; no sharing restart needed.", "IO 由 10 组增至 20 组，同时提升共享会话上限；更耗电。\n\n改动立即生效，无需重启分享。")
                                             )
                                             .setPositiveButton(L10n.tr("Enable", "开启")) { _, _ ->
                                                 turboOn = true
@@ -1494,6 +1496,7 @@ class MainActivity : ComponentActivity(), WifiP2pManager.ConnectionInfoListener 
                 return
             }
             val intent = Intent(this, HostService::class.java).apply {
+                action = "START"
                 putExtra("WIFI_BAND", selectedBand.intValue)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

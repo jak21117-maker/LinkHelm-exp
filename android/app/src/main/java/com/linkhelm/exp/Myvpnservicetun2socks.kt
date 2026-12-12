@@ -17,7 +17,11 @@ import java.io.File
 class MyVpnServiceTun2Socks : VpnService() {
 
     private var vpnInterface: ParcelFileDescriptor? = null
-    private var isRunning = false
+    // v0.8.1: @Volatile — written from the ProxyTest thread, the main thread
+    // (shutdownService) and read by the lwip-engine + keepalive loops. A
+    // plain field is a data race per the Java memory model that only works
+    // by JIT luck.
+    @Volatile private var isRunning = false
     private var proxyIp = ""
     private var proxyPort = 0
     // v1.5.43: SOCKS5 credentials (host enforces RFC 1929).
@@ -120,6 +124,13 @@ class MyVpnServiceTun2Socks : VpnService() {
         try {
             TProxyService.TProxyStopService()
         } catch (e: Exception) {}
+        // v0.8.1: the lwIP config carries the SOCKS5 credentials in
+        // plaintext; delete it on stop instead of leaving it in files/ to
+        // be picked up by backups (the backup rules exclude it too, but a
+        // stopped service has no reason to keep the secret on disk).
+        try {
+            File(filesDir, "linkhelm_lwip.yml").delete()
+        } catch (_: Exception) {}
         // 3. Remove foreground status and stop
         stopForeground(true)
         stopSelf()
@@ -164,7 +175,9 @@ class MyVpnServiceTun2Socks : VpnService() {
             // Start the lwIP engine (hev-socks5-tunnel) in a separate thread,
             // handing it the VpnService-provided TUN fd. Hev handles TCP/UDP/DNS
             // itself via its lwIP PCB stack — no separate concurrent DNS/UDP/TCP probes.
-            thread(name = "lwip-engine", isDaemon = false) {
+            // v0.8.1: daemon — a non-daemon engine thread polling a plain
+            // field could keep the :vpn process alive after destroy.
+            thread(name = "lwip-engine", isDaemon = true) {
                 runLwip(fd)
             }
 

@@ -43,6 +43,7 @@ class HostWatchdogReceiver : BroadcastReceiver() {
         // back to band=1, silently switching a 5 GHz group to 2.4 GHz.
         val prefs = context.getSharedPreferences("linkhelm_prefs", Context.MODE_PRIVATE)
         val serviceIntent = Intent(context, HostService::class.java).apply {
+            action = "RESTORE"
             putExtra("WIFI_BAND", prefs.getInt("last_wifi_band", 1))
         }
         try {

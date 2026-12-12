@@ -8,7 +8,7 @@
 //      routing in the default mode - ACE and LOL take the identical path.
 //   3) DNS never takes the native route.
 //   4) Legacy modes 1/2 still reachable as explicit opt-in (rollback kept).
-//   5) Phone-liveness watchdog ON by default, 10s x 3 strikes = 30s to fault.
+//   5) Phone-liveness watchdog ON by default, 10s interval, 3 strikes; advisory only.
 #include <cstdio>
 #include <string>
 
@@ -29,17 +29,17 @@ int main() {
     ExpPolicy pol = LoadPolicy();
     Check(pol.relay_mode == 0,
           "default relay_mode == 0 (all-relay / A++)");
-    Check(pol.fast_handshake == false,
-          "default fast_handshake == false (pipelined handshake reverted)");
+    // Production now uses only standard SOCKS5; fast-ab remains diagnostic-only.
+
     // DNS is application-level only; no system-DNS switch exists.
 
     // 5) Phone-liveness watchdog defaults.
     Check(pol.phone_liveness == true,
-          "default phone_liveness == true (auto-disconnect watchdog armed)");
+          "default phone_liveness == true (advisory probe enabled)");
     Check(pol.probe_interval_s == 10,
           "default probe_interval_s == 10");
     Check(pol.probe_strikes == 3,
-          "default probe_strikes == 3 (30s to declare phone lost)");
+          "default probe_strikes == 3 (advisory strike threshold)");
 
     // 2) Denylist loaded but inert in default mode (identical treatment).
     anticheat::InitNames();

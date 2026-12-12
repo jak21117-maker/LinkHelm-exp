@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdint>
 #include <string>
+#include "deadline_recv.h"
 
 namespace linkhelm {
 
@@ -33,11 +34,6 @@ enum class ExpConnectFail {
     ReplyUnknown,         // REP=0x01 general failure, cause unspecified
     ReplyProtocol,        // REP=0x02/0x07/0x08 command/protocol/address error
     ReplyInvalidRep,      // undefined REP value -> protocol violation
-    // v0.6.7 mux verdicts that are NOT target failures: a local or remote
-    // flow/quota limit (admission) and a local wait for the phone's open
-    // verdict that expired (ack). Never folded into target_fail.
-    Admission,
-    AckTimeout,
     // Link-side: the phone / SOCKS5 path itself did not work.
     Dial,                 // TCP connect to the phone failed
     Auth,                 // greeting or username/password rejected
@@ -49,10 +45,12 @@ enum class ExpConnectFail {
 
 // Shared fixed-length I/O with the engine's DNS path; a partial send/recv is
 // retried until the exact byte count is transferred or an error occurs.
-bool ExpSendAll(SOCKET s, const uint8_t* buf, int len);
+bool ExpSendAll(SOCKET s, const uint8_t* buf, int len, int* error = nullptr);
 // Exact-length read bounded by ONE absolute monotonic deadline (DNS path).
 bool ExpRecvAllUntil(SOCKET s, uint8_t* buf, int len,
-                     std::chrono::steady_clock::time_point deadline);
+                     std::chrono::steady_clock::time_point deadline,
+                     deadline_io::Result* result = nullptr,
+                     const std::atomic<bool>* running = nullptr);
 
 // Quick reachability + auth probe (greeting + RFC1929, no CONNECT).
 bool ExpSocks5Precheck(const std::string& phone_ip, uint16_t phone_port,
@@ -63,6 +61,7 @@ bool ExpSocks5Precheck(const std::string& phone_ip, uint16_t phone_port,
 // LAN but its Internet egress degraded — that must never tear the session.
 enum class LivenessStage {
     Ok,        // full probe passed
+    Local,                       // local socket/setup error, not endpoint loss
     Lan,       // TCP dial to phone failed (link / service down)
     Auth,      // TCP up but SOCKS5 auth failed (service half-dead / frozen)
     Upstream   // LAN + auth ok, public-resolver CONNECT failed (egress)
@@ -81,6 +80,7 @@ struct ExpSocks5Timing {
     int auth_ms = 0;
     int connect_ms = 0;
     int total_ms = 0;
+    uint16_t local_port = 0; // actual phone-facing TCP source port (host order)
 };
 
 // v0.6.4: dial + RFC1929 auth ONCE and leave the authenticated control socket
@@ -90,7 +90,8 @@ SOCKET ExpSocks5DialAndAuth(const std::string& phone_ip, uint16_t phone_port,
                             const ExpAuth& auth, std::string* err,
                             int* tcp_ms = nullptr, int* auth_ms = nullptr,
                             ExpConnectFail* fail = nullptr,
-                            uint32_t* local_ip_net = nullptr);
+                            uint32_t* local_ip_net = nullptr,
+                            uint16_t* local_port = nullptr);
 
 // CONNECT on an already authenticated socket. On failure the socket stays
 // open but its protocol state is undefined; the caller closes it once.
@@ -109,13 +110,10 @@ SOCKET ExpSocks5TcpConnect(const std::string& phone_ip, uint16_t phone_port,
                            uint32_t* local_ip_net = nullptr,
                            ExpConnectFail* fail = nullptr);
 
-// Pipelined greeting + auth + CONNECT in one write; serial fallback is above.
-SOCKET ExpSocks5TcpConnectFast(const std::string& phone_ip, uint16_t phone_port,
-                               const ExpAuth& auth, uint32_t dst_ip_net,
-                               uint16_t dst_port_net, std::string* err,
-                               ExpSocks5Timing* timing = nullptr,
-                               uint32_t* local_ip_net = nullptr,
-                               ExpConnectFail* fail = nullptr);
+// v1.0.0: the pipelined "Fast" handshake (ExpSocks5TcpConnectFast) was
+// removed — production, the probe tools and the selftest all use the
+// serial dial+auth+CONNECT path only. One handshake implementation,
+// one failure-classification surface.
 
 struct ExpUdpAssoc {
     SOCKET ctrl = INVALID_SOCKET;   // TCP control connection (owns the assoc)
@@ -135,9 +133,10 @@ bool ExpSocks5UdpSend(const ExpUdpAssoc& a, uint32_t dst_ip_net,
 // >0: payload length; 0: timeout; -1: fatal socket error;
 // -2..-5: malformed / foreign / fragmented / non-IPv4 datagram (skip, live on).
 int ExpSocks5UdpRecv(const ExpUdpAssoc& a, uint32_t* src_ip_net,
-                     uint16_t* src_port_net, uint8_t* buf, int buf_len);
+                     uint16_t* src_port_net, uint8_t* buf, int buf_len,
+                     int* error = nullptr);
 
-bool ExpSocks5UdpCtrlAlive(const ExpUdpAssoc& a);
+bool ExpSocks5UdpCtrlAlive(const ExpUdpAssoc& a, int* error = nullptr);
 void ExpSocks5UdpClose(ExpUdpAssoc* a);
 
 }  // namespace linkhelm

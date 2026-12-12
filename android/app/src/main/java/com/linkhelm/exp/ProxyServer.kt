@@ -6,11 +6,15 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.io.Closeable
-import java.net.DatagramPacket
-import java.net.DatagramSocket
+import java.nio.ByteBuffer
+import java.nio.channels.DatagramChannel
+import java.nio.channels.SelectionKey
+import java.nio.channels.Selector
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
+import java.nio.channels.ServerSocketChannel
+import java.nio.channels.SocketChannel
 import java.net.Socket
 import java.net.SocketException
 import java.net.SocketTimeoutException
@@ -24,7 +28,6 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
 internal enum class ProxyLogLevel { DEBUG, WARN, ERROR }
@@ -36,7 +39,7 @@ internal fun interface ProxyLogger {
 internal object AndroidProxyLogger : ProxyLogger {
     override fun log(level: ProxyLogLevel, message: String, error: Throwable?) {
         when (level) {
-            ProxyLogLevel.DEBUG -> Log.d("ProxyServer", message)
+            ProxyLogLevel.DEBUG -> if(message.contains("target-failure") || message.contains("cancelled") || message.contains("Server stop")) Log.d("ProxyServer", message) else Unit
             ProxyLogLevel.WARN -> Log.w("ProxyServer", message, error)
             ProxyLogLevel.ERROR -> Log.e("ProxyServer", message, error)
         }
@@ -107,7 +110,8 @@ data class ClientSnapshot(
 
 class ProxyServer internal constructor(
     config: Config,
-    private val logger: ProxyLogger
+    private val logger: ProxyLogger,
+    private val targetDial: (Socket, InetSocketAddress, Int) -> Unit = { socket, address, timeout -> socket.connect(address, timeout) }
 ) {
     constructor() : this(Config(), AndroidProxyLogger)
 
@@ -128,35 +132,36 @@ class ProxyServer internal constructor(
         // (kept for unit tests / legacy behaviour). HostService restricts this to the
         // Wi-Fi Direct /24 so devices on other networks cannot use the open proxy.
         val allowedClientRanges: List<String> = emptyList(),
-        val coreThreads: Int = 16,
-        val maxThreads: Int = 896,
+        val coreThreads: Int = 8,
+        val maxThreads: Int = 64,
         val maxConnectionsPerClient: Int = 375,
         // Global session budget = TCP sessions + UDP-association control
         // connections. Admission ceiling sized below the thread pool
         // (threads stay the reserve for accept/UDP-cleanup).
-        val maxTcpSessions: Int = 800,
+        val maxTcpSessions: Int = 500,
         val maxTcpSessionsPerClient: Int = 375,
         // UDP ceilings equal the TCP budget (the old ~sessions/3 3:1 ration
         // is gone). The per-device UDP ceiling follows the same dynamic
         // per-device quota as TCP (see udpPerDeviceCap).
-        val maxUdpAssociations: Int = 800,
+        val maxUdpAssociations: Int = 500,
         val maxUdpAssociationsPerClient: Int = 400,
         // v1.5.45: accept backlog = admit queue limit.
         val maxAdmitQueue: Int = 256,
         val workerKeepAliveMs: Long = 60_000L,
         val connectTimeoutMs: Int = 15_000,
         val handshakeTimeoutMs: Int = 15_000,
-        // v1.5.4: 60s -> 30s. This is ONLY the liveness poll slice (soTimeout
-        // on the client/target sockets): each timeout is a harmless wakeup
-        val socketPollIntervalMs: Int = 30_000,
         // send/receive refreshes the timer). Active sessions are NEVER
         // reaped; this only bounds socket/FD waste from long-dead lobbies.
         val tcpIdleTimeoutMs: Long = 10_800_000L,
         val udpTargetTimeoutMs: Int = 30_000,
         // beta1.0.3: UDP target-endpoint idle reclamation. Field guidance:
         // start measuring at 300s; interactive/video UDP flows tolerate 600-900s.
-        val udpIdleTimeoutMs: Long = 300_000L,
-        val quotaDebounceMs: Long = 30_000L,
+        // v0.8.1: 300s -> 900s. The idle close tore the UDP association's
+        // control TCP after five quiet minutes, which the Windows field log
+        // showed as "end=control-closed" churn ("IO 半关闭") before every
+        // cold datagram; 900s matches the upper guidance and stops the
+        // five-minute reconnect storm.
+        val udpIdleTimeoutMs: Long = 900_000L,
         // exits). User contract: 拥堵时 300 — and never below the
         // usage never touches this; it only applies when the shared budget
         val congestionQuotaPerClient: Int = 300,
@@ -179,8 +184,8 @@ class ProxyServer internal constructor(
             require(SOCKS_CREDENTIAL_REGEX.matches(socksPass)) { "socksPass must be 8-13 alnum" }
             require(coreThreads > 0)
             require(maxThreads >= coreThreads)
-            require(maxConnectionsPerClient in 1..maxThreads)
-            require(maxTcpSessions in 1..maxThreads)
+            require(maxConnectionsPerClient > 0)
+            require(maxTcpSessions > 0)
             require(maxTcpSessionsPerClient in 1..maxTcpSessions)
             require(maxUdpAssociations > 0)
             require(maxUdpAssociationsPerClient > 0)
@@ -188,11 +193,9 @@ class ProxyServer internal constructor(
             require(workerKeepAliveMs > 0)
             require(connectTimeoutMs > 0)
             require(handshakeTimeoutMs > 0)
-            require(socketPollIntervalMs > 0)
-            require(tcpIdleTimeoutMs >= socketPollIntervalMs)
+            require(tcpIdleTimeoutMs > 0)
             require(udpTargetTimeoutMs > 0)
             require(udpIdleTimeoutMs > 0)
-            require(quotaDebounceMs >= 0)
             // Only positivity is required: the overlay applies via
             // minOf(base, congestionQuotaPerClient), so it can never RAISE a
             // smaller configured base (small test configs rely on this).
@@ -205,6 +208,9 @@ class ProxyServer internal constructor(
 
     internal data class Metrics(
         val activeConnections: Int,
+        val reservedSlots: Int,
+        val udpReservedSlots: Int,
+        val slotLimit: Int,
         val rejectedConnections: Int,
         val activeTcpSessions: Int,
         val activeUdpAssociations: Int,
@@ -218,10 +224,34 @@ class ProxyServer internal constructor(
     private val running = AtomicBoolean(false)
     private val startLatch = CountDownLatch(1)
     private val connectionSequence = AtomicLong(0)
+    // v0.8.1: consecutive RFC1929 failures per source IP (brute-force guard).
+    private val authFailureStreaks = java.util.concurrent.ConcurrentHashMap<String, Int>()
     private val udpAssociationSequence = AtomicLong(0)
     private val workerSequence = AtomicInteger(0)
-    private val pipeSequence = AtomicInteger(0)
+    internal val ioPool = NioRelayPool()
+    @Volatile private var ioGroups = NioRelayPool.NORMAL
+    internal fun ioWorkerCount() = ioPool.liveWorkers()
+    internal fun ioCounts() = ioPool.counts()
+    internal fun ioLoads() = ioPool.loads()
+    private fun dialLimit() = minOf(config.maxThreads, if(ioGroups == NioRelayPool.STRONG) 128 else 64)
 
+    // Admission/release transaction shared by control connections and UDP associations.
+    // Never held during socket I/O, authentication or payload forwarding.
+    private val sessionQuotaLock = Any()
+    // One token per successfully reserved control connection or UDP association.
+    // The existing quota transaction is unchanged; only the token can release it.
+    private val leaseSequence = AtomicLong(0)
+    private inner class SessionLease(val clientIp: String, private val udp: Boolean) : Closeable {
+        val id = leaseSequence.incrementAndGet()
+        private val returned = AtomicBoolean(false)
+        override fun close() {
+            if (!returned.compareAndSet(false, true)) return
+            if (udp) releaseUdp(clientIp) else releaseConnection(clientIp)
+        }
+    }
+    // A ProxyServer instance belongs to one HostService generation; a new
+    // start must allocate a fresh instance (startLatch is likewise one-shot).
+    private val startedOnce = AtomicBoolean(false)
     private val activeConnections = AtomicInteger(0)
     private val rejectedConnections = AtomicInteger(0)
 
@@ -262,8 +292,10 @@ class ProxyServer internal constructor(
     internal val congestionActive = AtomicBoolean(false)
 
     companion object {
-        const val NORMAL_MAX_THREADS = 896
-        const val TURBO_MAX_THREADS = 1536
+
+        // v0.8.1: consecutive RFC1929 auth failures from one source IP
+        // before that IP is dropped before negotiation (brute-force guard).
+        private const val kAuthFailureLimit = 10
 
         const val PER_DEVICE_MIN = 350
         const val PER_DEVICE_MAX = 400
@@ -280,6 +312,13 @@ class ProxyServer internal constructor(
         const val PRESSURE_MIN_QUOTA_PER_DEVICE = 200
 
         // Multi-target UDP associations are always enabled.
+        // v1.0.0 (review A05 — one protocol ladder): the UDP ASSOCIATION
+        // idle lifetime is a PROTOCOL constant, not a profile knob — the
+        // v0.8.1 default (900 s) used to be silently overridden by the
+        // STANDARD/TURBO profiles (300/600 s). Profiles now vary only the
+        // capacity dimensions (threads/sessions/queue); every profile keeps
+        // udpIdleTimeoutMs = 900 s so the whole chain agrees:
+        //   UDP target endpoint 30 s < PC mapping 300 s < association 900 s.
         internal enum class SessionProfile(
             val maxThreads: Int,
             val maxTcpSessions: Int,
@@ -291,8 +330,8 @@ class ProxyServer internal constructor(
             val udpCleanupIntervalMs: Long,
             val tcpIdleTimeoutMs: Long
         ) {
-            STANDARD(896, 800, 375, 800, 400, 256, 300_000L, 60_000L, 10_800_000L),
-            TURBO(1536, 1400, 375, 1400, 400, 256, 600_000L, 90_000L, 21_600_000L)
+            STANDARD(64, 500, 375, 500, 400, 256, 900_000L, 60_000L, 10_800_000L),
+            TURBO(128, 1000, 375, 1000, 400, 256, 900_000L, 90_000L, 21_600_000L)
         }
 
         // never randomized — both ends (APK/EXE) hardcode the same values, interoperable out of the box;
@@ -323,12 +362,12 @@ class ProxyServer internal constructor(
             tcpIdleTimeoutMs = profile.tcpIdleTimeoutMs
         )
         clientPool?.let { pool ->
-            pool.corePoolSize = minOf(config.coreThreads, profile.maxThreads)
-            pool.maximumPoolSize = profile.maxThreads
+            pool.corePoolSize = minOf(config.coreThreads, dialLimit())
+            pool.maximumPoolSize = dialLimit()
         }
         log(
             ProxyLogLevel.WARN,
-            "Session profile ${profile.name}: worker limit ${profile.maxThreads}, " +
+            "Session profile ${profile.name}: IO groups $ioGroups, dial limit ${dialLimit()}, " +
                 "SHARED session budget ${profile.maxTcpSessions} (TCP+UDP together, no ratio; " +
                 "per-device floats ${PER_DEVICE_MIN}-${PER_DEVICE_MAX}), " +
                 "queue ${profile.maxAdmitQueue}, UDP idle ${profile.udpIdleTimeoutMs / 1000}s"
@@ -337,14 +376,18 @@ class ProxyServer internal constructor(
 
     /**
      * beta1.0.51: live turbo-mode resize — swap the whole TURBO profile on
-     * the RUNNING pool. 1400 shared sessions target MULTI-device total
+     * the RUNNING pool. 1000 shared sessions target MULTI-device total
      * capacity; it is not a single-device accelerator. The per-device
      * ceiling is the shared dynamic quota (see dynamicPerDeviceQuota and the
      * 30s sampler). Takes effect IMMEDIATELY; no share stop/start.
      */
     internal fun applyTurboMode(enabled: Boolean) {
-        val target = if (enabled) TURBO_MAX_THREADS else NORMAL_MAX_THREADS
-        if (config.maxThreads == target) return
+        val groups = if(enabled) NioRelayPool.STRONG else NioRelayPool.NORMAL
+        if(ioGroups == groups) return
+        if(running.get()) try { ioPool.resize(groups) } catch(e: Exception) {
+            log(ProxyLogLevel.ERROR,"IO group resize failed; keeping existing groups",e);return
+        }
+        ioGroups=groups
         applySessionProfile(if (enabled) SessionProfile.TURBO else SessionProfile.STANDARD)
     }
 
@@ -360,11 +403,22 @@ class ProxyServer internal constructor(
         }
         if (config.socksUser == user && config.socksPass == pass) return true
         config = config.copy(socksUser = user, socksPass = pass)
-        log(ProxyLogLevel.WARN, "SOCKS5 credentials updated (immediate; new connections must use the new credentials).")
+        // v1.0.0 (review A04): a credential change clears the brute-force
+        // table — the old code left banned IPs locked out even after the
+        // operator proved ownership by setting new credentials.
+        authFailureStreaks.clear()
+        log(ProxyLogLevel.WARN, "SOCKS5 credentials updated (immediate; new connections must use the new credentials; per-IP failure counters reset).")
         return true
     }
 
     private val lastMetricsLogAt = AtomicLong(0L)
+    private val ioFailures=AtomicInteger(0)
+    private val lastIoFailureLog=AtomicLong(0L)
+    private fun noteIoFailure(failure: Throwable){
+        val n=ioFailures.incrementAndGet();val now=elapsedRealtimeMs();val last=lastIoFailureLog.get()
+        if((last==0L || now-last>=8_000L) && lastIoFailureLog.compareAndSet(last,now))
+            log(ProxyLogLevel.WARN,"IO failures total=$n last=${failure.javaClass.simpleName}")
+    }
 
     private fun isLoopbackIp(ip: String): Boolean =
         ip.startsWith("127.") || ip == "::1" || ip == "localhost"
@@ -392,27 +446,30 @@ class ProxyServer internal constructor(
     internal var secondaryListeningPort: Int = -1
         private set
     @Volatile private var serverThread: Thread? = null
+    @Volatile private var secondaryThread: Thread? = null
+
     @Volatile private var cleanupThread: Thread? = null
     @Volatile private var quotaSamplerThread: Thread? = null
     @Volatile private var startFailure: Throwable? = null
     @Volatile private var listeningPort = -1
 
     fun start() {
-        if (!running.compareAndSet(false, true)) {
-            log(ProxyLogLevel.WARN, "Server already running")
+        if (!startedOnce.compareAndSet(false, true) || !running.compareAndSet(false, true)) {
+            log(ProxyLogLevel.WARN, "Server already started; create a new instance after drain")
             return
         }
 
+        try { ioPool.resize(ioGroups) } catch(e: Exception) {
+            startFailure=e;startLatch.countDown();stop();return
+        }
         val executor = ThreadPoolExecutor(
-            config.coreThreads,
-            config.maxThreads,
+            minOf(config.coreThreads,dialLimit()),
+            dialLimit(),
             config.workerKeepAliveMs,
             TimeUnit.MILLISECONDS,
             SynchronousQueue(true),
             ThreadFactory { runnable ->
-                Thread(runnable, "Proxy-Worker-${workerSequence.incrementAndGet()}").apply {
-                    priority = Thread.NORM_PRIORITY + 1
-                }
+                Thread(runnable, "Proxy-Dial-${workerSequence.incrementAndGet()}")
             },
             ThreadPoolExecutor.AbortPolicy()
         ).apply {
@@ -425,7 +482,7 @@ class ProxyServer internal constructor(
         }
         // bind or accept here degrades to single-port mode; it NEVER tears
         if (config.secondaryPort >= 0) {
-            thread(name = "ProxyServer-Standby", isDaemon = true) {
+            secondaryThread = thread(name = "ProxyServer-Standby", isDaemon = true) {
                 runSecondaryAcceptLoop(executor)
             }
         }
@@ -465,7 +522,7 @@ class ProxyServer internal constructor(
     }
 
     fun stop() {
-        val wasRunning = running.getAndSet(false)
+        val wasRunning = synchronized(sessionQuotaLock) { running.getAndSet(false) }
         if (wasRunning) log(ProxyLogLevel.DEBUG, "Stopping server...")
 
         tryClose(serverSocket)
@@ -474,17 +531,41 @@ class ProxyServer internal constructor(
         cleanupThread?.interrupt()
         quotaSamplerThread?.interrupt()
 
-        activeTcpSessions.toList().forEach { it.close() }
-        udpAssociations.values.toList().forEach { it.close() }
-        activeClientSockets.toList().forEach { tryClose(it) }
-        activeTargetSockets.toList().forEach { tryClose(it) }
+        ioPool.stop()
+        udpAssociations.values.toTypedArray().forEach { it.close() }
+        activeClientSockets.toTypedArray().forEach { tryClose(it) }
+        activeTargetSockets.toTypedArray().forEach { tryClose(it) }
 
         clientPool?.shutdownNow()
-        logMetrics("Server stop requested")
+        if(wasRunning) log(ProxyLogLevel.DEBUG,"Server stop requested; IO errors=${ioFailures.get()}")
     }
 
     internal fun awaitStarted(timeoutMs: Long = 5_000L): Boolean =
-        startLatch.await(timeoutMs, TimeUnit.MILLISECONDS) && startFailure == null && listeningPort >= 0
+        startLatch.await(timeoutMs, TimeUnit.MILLISECONDS) && running.get() && startFailure == null && listeningPort >= 0
+
+    // Worker-side drain confirmation; never block the Android main looper.
+    internal fun awaitStopped(timeoutMs: Long = 8_000L): Boolean {
+        val deadline = elapsedRealtimeMs() + timeoutMs.coerceAtLeast(0L)
+        fun left() = (deadline - elapsedRealtimeMs()).coerceAtLeast(0L)
+        fun join(t: Thread?): Boolean {
+            if (t == null || !t.isAlive) return true
+            if (t === Thread.currentThread() || left() == 0L) return false
+            t.join(left().coerceAtLeast(1L))
+            return !t.isAlive
+        }
+        if (running.get()) return false
+        return try {
+            if (!listOf(serverThread, secondaryThread, cleanupThread, quotaSamplerThread).all { join(it) }) return false
+            if (clientPool?.awaitTermination(left(), TimeUnit.MILLISECONDS) == false) return false
+            if (!ioPool.awaitStopped(left())) return false
+            val m = metrics()
+            m.reservedSlots == 0 && m.activeConnections == 0 && m.udpReservedSlots == 0 &&
+                activeTcpSessions.isEmpty() && udpAssociations.isEmpty() &&
+                activeClientSockets.isEmpty() && activeTargetSockets.isEmpty() && udpTargetCount.get()==0
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt(); false
+        }
+    }
 
 
     /** v1.4.4: current downstream-device roster for the host UI. */
@@ -509,15 +590,16 @@ class ProxyServer internal constructor(
         blockedClients.add(ip)
         seenClients.putIfAbsent(ip, AtomicLong(System.currentTimeMillis()))?.set(System.currentTimeMillis())
         var closed = 0
-        activeClientSockets.toList().forEach { socket ->
+        activeClientSockets.toTypedArray().forEach { socket ->
             if (socket.inetAddress?.hostAddress == ip) {
                 tryClose(socket)
                 closed++
             }
         }
-        udpAssociations.values.toList().forEach { association ->
+        udpAssociations.values.toTypedArray().forEach { association ->
             if (association.clientIp == ip) association.close()
         }
+        ioPool.wakeAll()
         log(ProxyLogLevel.WARN, "Kicked client $ip (closed $closed sockets, blocked until restart)")
         return closed
     }
@@ -528,31 +610,36 @@ class ProxyServer internal constructor(
 
     internal fun metrics(): Metrics {
         val executor = clientPool
-        return Metrics(
+        return synchronized(sessionQuotaLock) { Metrics(
             activeConnections = activeConnections.get(),
+            reservedSlots = activeSessions.get(),
+            udpReservedSlots = activeUdpGlobal.get(),
+            slotLimit = config.maxTcpSessions,
             rejectedConnections = rejectedConnections.get(),
             activeTcpSessions = activeTcpSessions.size,
             activeUdpAssociations = udpAssociations.size,
             activeByClient = activeByClient.mapValues { it.value.get() },
             executorActiveThreads = executor?.activeCount ?: 0,
             executorPoolSize = executor?.poolSize ?: 0
-        )
+        ) }
     }
 
     private fun runAcceptLoop(executor: ThreadPoolExecutor) {
+        var localSocket: ServerSocket? = null
         try {
-            val socket = ServerSocket().apply {
+            val socket = ServerSocketChannel.open().socket().also { localSocket = it }.apply {
                 reuseAddress = true
                 receiveBufferSize = 256 * 1024
                 // Minimal hardening: bind to the configured address (HostService passes the
                 // Wi-Fi Direct group owner IP) instead of always exposing 0.0.0.0.
                 bind(InetSocketAddress(config.bindAddress, config.port), config.maxAdmitQueue)
             }
-            serverSocket = socket
-            listeningPort = socket.localPort
+            val published = synchronized(sessionQuotaLock) {
+                if (!running.get()) false else { serverSocket = socket; listeningPort = socket.localPort; true }
+            }
             startLatch.countDown()
 
-            if (!running.get()) {
+            if (!published) {
                 tryClose(socket)
                 return
             }
@@ -560,7 +647,7 @@ class ProxyServer internal constructor(
             log(
                 ProxyLogLevel.DEBUG,
                 "Proxy server started on port $listeningPort " +
-                    "(workers=${config.coreThreads}-${config.maxThreads}, perClient=${config.maxConnectionsPerClient})"
+                    "(IO groups=$ioGroups, dial limit=${dialLimit()}, perClient=${config.maxConnectionsPerClient})"
             )
 
             while (running.get() && !socket.isClosed) {
@@ -580,14 +667,16 @@ class ProxyServer internal constructor(
                 }
             }
         } catch (error: Throwable) {
+            val failedWhileRunning = running.get()
             startFailure = error
             running.set(false)
             startLatch.countDown()
             executor.shutdownNow()
             cleanupThread?.interrupt()
-            log(ProxyLogLevel.ERROR, "Proxy server failed to start", error)
+            stop()
+            if (failedWhileRunning) log(ProxyLogLevel.ERROR, "Proxy server failed to start", error)
         } finally {
-            tryClose(serverSocket)
+            tryClose(localSocket)
             if (running.get()) {
                 log(ProxyLogLevel.ERROR, "Accept loop exited while the proxy was still marked running")
                 stop()
@@ -604,8 +693,9 @@ class ProxyServer internal constructor(
      * only paths that may take the whole service down.
      */
     private fun runSecondaryAcceptLoop(executor: ThreadPoolExecutor) {
+        var localSocket: ServerSocket? = null
         val socket: ServerSocket = try {
-            ServerSocket().apply {
+            ServerSocketChannel.open().socket().also { localSocket = it }.apply {
                 // No reuseAddress on the standby: a LISTEN socket has no
                 // TIME_WAIT of its own, and on Windows SO_REUSEADDR would let
                 // this bind succeed even over an active port (hijack), which
@@ -614,19 +704,21 @@ class ProxyServer internal constructor(
                 bind(InetSocketAddress(config.bindAddress, config.secondaryPort), config.maxAdmitQueue)
             }
         } catch (error: Exception) {
-            log(
+            tryClose(localSocket)
+            if (running.get()) log(
                 ProxyLogLevel.WARN,
                 "Secondary channel :${config.secondaryPort} bind failed; degraded to single channel (primary unaffected)",
                 error
             )
             return
         }
-        if (!running.get()) {
+        val published = synchronized(sessionQuotaLock) {
+            if (!running.get()) false else { secondaryServerSocket = socket; secondaryListeningPort = socket.localPort; true }
+        }
+        if (!published) {
             tryClose(socket)
             return
         }
-        secondaryServerSocket = socket
-        secondaryListeningPort = socket.localPort
         log(ProxyLogLevel.DEBUG, "Secondary channel ready :$secondaryListeningPort (shares the thread pool and connection quota with the primary)")
 
         while (running.get() && !socket.isClosed) {
@@ -690,8 +782,9 @@ class ProxyServer internal constructor(
                         if (waited == null) {
                             // Already reserved by awaitQuotaSlot: take
                             // ownership in THIS worker, no second submit.
-                            activeClientSockets.add(client)
-                            handleClient(client, clientIp, laneTag)
+                            val lease = SessionLease(clientIp, false)
+                            if (trackReservedClient(client, lease))
+                                handleClient(client, lease, laneTag)
                         } else {
                             rejectClient(client, clientIp, waited)
                         }
@@ -707,14 +800,26 @@ class ProxyServer internal constructor(
         admitClient(executor, client, clientIp, laneTag)
     }
 
+    // Serialize registration against Stop closing admission. If Stop wins,
+    // release the reservation and close outside the quota lock.
+    private fun trackReservedClient(client: Socket, lease: SessionLease): Boolean {
+        val tracked = synchronized(sessionQuotaLock) {
+            if (!running.get()) false else { activeClientSockets.add(client); true }
+        }
+        if (!tracked) { tryClose(client); lease.close() }
+        return tracked
+    }
+
     private fun admitClient(executor: ThreadPoolExecutor, client: Socket, clientIp: String, laneTag: String) {
-        activeClientSockets.add(client)
+        val lease = SessionLease(clientIp, false)
+        if (!trackReservedClient(client, lease)) return
         try {
-            executor.execute { handleClient(client, clientIp, laneTag) }
+            executor.execute { handleClient(client, lease, laneTag) }
             logMetrics("Accepted client $clientIp (lane $laneTag)")
         } catch (error: RejectedExecutionException) {
             activeClientSockets.remove(client)
-            releaseConnection(clientIp)
+            tryClose(client)
+            lease.close()
             rejectPoolSaturated(client, clientIp, error)
         }
     }
@@ -748,6 +853,7 @@ class ProxyServer internal constructor(
         while (true) {
             val reason = reserveConnection(clientIp)
             if (reason == null) return null
+            if (!running.get()) return "server stopping"
             if (elapsedRealtimeMs() >= deadline) return reason
             try {
                 Thread.sleep(100)
@@ -807,81 +913,90 @@ class ProxyServer internal constructor(
         return count
     }
 
-    /** v1.4.9: returns the rejection reason, or null when the connection is admitted. */
-    private fun reserveConnection(clientIp: String): String? {
+    // Both entry points share the existing global CAS budget. Per-client
+    // quotas, pressure policy, UDP control-slot accounting and wire behavior stay intact.
+    private fun tryReserveSessionSlot(): Boolean {
         while (true) {
             val current = activeSessions.get()
-            if (current >= config.maxTcpSessions) {
-                quotaWaitAttempts.incrementAndGet()
-                return "global session limit reached"
-            }
-            if (activeSessions.compareAndSet(current, current + 1)) break
+            if (current >= minOf(config.maxTcpSessions,ioGroups*NioRelayPool.CAP)) return false
+            if (activeSessions.compareAndSet(current, current + 1)) return true
         }
-        activeConnections.incrementAndGet()
-
-        // enters only after sessions hold ≥95% of the shared budget for 15s
-        // (filters short CPU spikes), leaves only after <95% holds for 5min
-        val poolLevel = activeSessions.get()
-        val now = elapsedRealtimeMs()
-        if (poolLevel * 100 >= config.maxTcpSessions * 95) {
-            lowPressureSinceMs.set(0L)
-            if (highPressureSinceMs.get() == 0L) highPressureSinceMs.set(now)
-            if (!congestionActive.get() &&
-                now - highPressureSinceMs.get() >= PROTECT_ENTER_SUSTAIN_MS &&
-                congestionActive.compareAndSet(false, true)
-            ) {
-                log(
-                    ProxyLogLevel.WARN,
-                    "Extreme pressure PROTECT engaged (sessions $poolLevel/${config.maxTcpSessions} >= 95% for 15s): " +
-                        "per-device NEW-session admission tightened to ${config.congestionQuotaPerClient}; established connections are unaffected"
-                )
-            }
-        } else {
-            highPressureSinceMs.set(0L)
-            if (poolLevel * 100 < config.maxTcpSessions * 95) {
-                if (lowPressureSinceMs.get() == 0L) lowPressureSinceMs.set(now)
-                if (congestionActive.get() &&
-                    now - lowPressureSinceMs.get() >= PROTECT_EXIT_SUSTAIN_MS &&
-                    congestionActive.compareAndSet(true, false)
-                ) {
-                    log(
-                        ProxyLogLevel.WARN,
-                        "Pressure eased RECOVER (sessions <95% for 5min): normal per-device admission restored"
-                    )
-                }
-            } else {
-                lowPressureSinceMs.set(0L)
-            }
-        }
-
-        var reserved = false
-        activeByClient.compute(clientIp) { _, existing ->
-            val counter = existing ?: AtomicInteger(0)
-            // A brand-new IP is not in activeByClient yet — count it; the
-            // loopback self-test never inflates the device count.
-            val deviceCount = quotaDeviceCount(clientIp, existing == null)
-            val udpCount = activeUdpByClient[clientIp]?.get() ?: 0
-            if (counter.get() + udpCount < perClientQuotaFor(deviceCount)) {
-                counter.incrementAndGet()
-                reserved = true
-            }
-            counter
-        }
-        if (!reserved) {
-            activeSessions.decrementAndGet()
-            activeConnections.decrementAndGet()
-            quotaWaitAttempts.incrementAndGet()
-            return "per-client connection limit reached"
-        }
-        return null
     }
 
-    private fun releaseConnection(clientIp: String) {
+    /** Returns the rejection reason, or null when the connection is admitted. */
+    private fun reserveConnection(clientIp: String): String? {
+        var pressureLog: String? = null
+        val reason = synchronized(sessionQuotaLock) {
+            if (!running.get()) return@synchronized "server stopping"
+            if (!tryReserveSessionSlot()) {
+                quotaWaitAttempts.incrementAndGet()
+                return@synchronized "global session limit reached"
+            }
+            activeConnections.incrementAndGet()
+
+            // enters only after sessions hold ≥95% of the shared budget for 15s
+            // (filters short CPU spikes), leaves only after <95% holds for 5min
+            val poolLevel = activeSessions.get()
+            val now = elapsedRealtimeMs()
+            if (poolLevel * 100 >= config.maxTcpSessions * 95) {
+                lowPressureSinceMs.set(0L)
+                if (highPressureSinceMs.get() == 0L) highPressureSinceMs.set(now)
+                if (!congestionActive.get() &&
+                    now - highPressureSinceMs.get() >= PROTECT_ENTER_SUSTAIN_MS &&
+                    congestionActive.compareAndSet(false, true)
+                ) {
+                    pressureLog = "Extreme pressure PROTECT engaged (sessions $poolLevel/${config.maxTcpSessions} >= 95% for 15s): " +
+                        "per-device NEW-session admission tightened to ${config.congestionQuotaPerClient}; established connections are unaffected"
+                }
+            } else {
+                highPressureSinceMs.set(0L)
+                if (poolLevel * 100 < config.maxTcpSessions * 95) {
+                    if (lowPressureSinceMs.get() == 0L) lowPressureSinceMs.set(now)
+                    if (congestionActive.get() &&
+                        now - lowPressureSinceMs.get() >= PROTECT_EXIT_SUSTAIN_MS &&
+                        congestionActive.compareAndSet(true, false)
+                    ) {
+                        pressureLog = "Pressure eased RECOVER (sessions <95% for 5min): normal per-device admission restored"
+                    }
+                } else {
+                    lowPressureSinceMs.set(0L)
+                }
+            }
+
+            var reserved = false
+            activeByClient.compute(clientIp) { _, existing ->
+                val counter = existing ?: AtomicInteger(0)
+                // A brand-new IP is not in activeByClient yet — count it; the
+                // loopback self-test never inflates the device count.
+                val deviceCount = quotaDeviceCount(clientIp, existing == null)
+                // activeByClient already includes UDP control connections.
+                if (counter.get() < perClientQuotaFor(deviceCount)) {
+                    counter.incrementAndGet()
+                    reserved = true
+                }
+                if (counter.get() == 0) null else counter
+            }
+            if (!reserved) {
+                activeSessions.decrementAndGet()
+                activeConnections.decrementAndGet()
+                quotaWaitAttempts.incrementAndGet()
+                return@synchronized "per-client connection limit reached"
+            }
+            null
+        }
+
+        // External logger may call back into UI; never hold the quota lock.
+        pressureLog?.let { log(ProxyLogLevel.WARN, it) }
+        return reason
+    }
+
+    private fun releaseConnection(clientIp: String) = synchronized(sessionQuotaLock) {
         activeSessions.decrementAndGet()
         activeConnections.decrementAndGet()
         activeByClient.computeIfPresent(clientIp) { _, counter ->
             if (counter.decrementAndGet() <= 0) null else counter
         }
+        Unit
     }
 
     /**
@@ -902,40 +1017,20 @@ class ProxyServer internal constructor(
      * client as a SOCKS5 general failure (see handleUdpAssociate), never as a
      * silent hang — third-party clients retry blindly on timeouts.
      */
-    private fun reserveUdp(clientIp: String): String? {
-        // counters remain for metrics/reporting only.
-        while (true) {
-            val current = activeSessions.get()
-            if (current >= config.maxTcpSessions) return "global session limit reached"
-            if (activeSessions.compareAndSet(current, current + 1)) break
-        }
+    // UDP control already owns the logical session slot. This counts only
+    // the independent UDP subset, not a second logical session.
+    private fun reserveUdp(clientIp: String): String? = synchronized(sessionQuotaLock) {
+        if (!running.get()) return@synchronized "server stopping"
+        if (activeUdpGlobal.get()>=config.maxUdpAssociations ||
+            (activeUdpByClient[clientIp]?.get() ?: 0)>=udpPerDeviceCap(clientIp)) return@synchronized "UDP association limit reached"
         activeUdpGlobal.incrementAndGet()
-        var reserved = false
-        activeUdpByClient.compute(clientIp) { _, existing ->
-            val counter = existing ?: AtomicInteger(0)
-            // The per-device budget is shared: this device's TCP sessions
-            // (activeByClient) count against the same quota.
-            val tcpCount = activeByClient[clientIp]?.get() ?: 0
-            if (counter.get() + tcpCount < udpPerDeviceCap(clientIp)) {
-                counter.incrementAndGet()
-                reserved = true
-            }
-            counter
-        }
-        if (!reserved) {
-            activeSessions.decrementAndGet()
-            activeUdpGlobal.decrementAndGet()
-            return "per-client UDP session limit reached"
-        }
-        return null
+        activeUdpByClient.computeIfAbsent(clientIp){AtomicInteger(0)}.incrementAndGet()
+        null
     }
-
-    private fun releaseUdp(clientIp: String) {
-        activeSessions.decrementAndGet()
+    private fun releaseUdp(clientIp: String) = synchronized(sessionQuotaLock) {
         activeUdpGlobal.decrementAndGet()
-        activeUdpByClient.computeIfPresent(clientIp) { _, counter ->
-            if (counter.decrementAndGet() <= 0) null else counter
-        }
+        activeUdpByClient.computeIfPresent(clientIp) { _, counter -> if(counter.decrementAndGet()<=0)null else counter }
+        Unit
     }
 
     private fun rejectClient(client: Socket, clientIp: String, reason: String, error: Throwable? = null) {
@@ -968,9 +1063,24 @@ class ProxyServer internal constructor(
         )
     }
 
-    private fun handleClient(client: Socket, clientIp: String, laneTag: String = "A") {
-        val clientId = "$clientIp:${client.port}#${connectionSequence.incrementAndGet()}(lane $laneTag)"
+    private fun handleClient(client: Socket, lease: SessionLease, laneTag: String = "A") {
+        val clientIp = lease.clientIp
+        val clientId = "$clientIp:${client.port}#${connectionSequence.incrementAndGet()}(lane $laneTag lease=${lease.id})"
+        // v0.8.1: brute-force guard. RFC 1929 has no failure limit of its
+        // own; an in-subnet host (or a local app via 127.0.0.1) could guess
+        // credentials forever. After 10 consecutive failures from one IP the
+        // connection is dropped at the greeting stage until a success resets
+        // the streak. No sleeps — the worker pool is never held hostage.
+        // v1.0.0 (review A04): the check moved INSIDE the try block so the
+        // finally clause still releases the ticket and lease; the old
+        // pre-try return leaked both on every banned-IP connection.
+        var handedOff=false
+        var ticket: NioRelayPool.Ticket?=null
         try {
+            if ((authFailureStreaks[clientIp] ?: 0) >= kAuthFailureLimit) {
+                log(ProxyLogLevel.WARN, "[$clientId] auth failure limit reached; dropping before negotiation")
+                return
+            }
             val input = client.getInputStream()
             val output = client.getOutputStream()
             val greeting = Socks5Parser.readGreeting(input)
@@ -990,9 +1100,11 @@ class ProxyServer internal constructor(
             output.flush()
             if (!authOk) {
                 // v1.5.43: don't leak which side mismatched in the log.
+                authFailureStreaks.merge(clientIp, 1) { streak, inc -> streak + inc }
                 log(ProxyLogLevel.WARN, "[$clientId] Incorrect SOCKS5 account or password; connection rejected.")
                 return
             }
+            authFailureStreaks.remove(clientIp)
             log(ProxyLogLevel.DEBUG, "[$clientId] SOCKS5 authentication passed.")
 
             val request = try {
@@ -1002,16 +1114,21 @@ class ProxyServer internal constructor(
                 throw error
             }
 
+            if(request.command==Socks5Parser.COMMAND_CONNECT || request.command==Socks5Parser.COMMAND_UDP_ASSOCIATE) {
+                ticket=ioPool.reserve()
+                if(ticket==null){sendReply(output,Socks5Parser.REPLY_GENERAL_FAILURE);return}
+            }
             when (request.command) {
                 Socks5Parser.COMMAND_CONNECT -> {
                     if (request.targetPort == 0) {
-                        sendReply(output, Socks5Parser.REPLY_CONNECTION_REFUSED)
+                        val sent = sendReply(output, Socks5Parser.REPLY_GENERAL_FAILURE)
+                        log(ProxyLogLevel.DEBUG, "[$clientId] invalid-target-port=0 REP=1 sent=$sent")
                         return
                     }
-                    handleTcpConnect(client, input, output, request, clientId)
+                    handedOff=handleTcpConnect(client, output, request, clientId, lease,ticket!!)
                 }
                 Socks5Parser.COMMAND_UDP_ASSOCIATE ->
-                    handleUdpAssociate(client, input, output, clientIp, clientId)
+                    handedOff=handleUdpAssociate(client, output, clientIp, clientId, lease,ticket!!)
                 else -> {
                     sendReply(output, Socks5Parser.REPLY_COMMAND_NOT_SUPPORTED)
                     log(ProxyLogLevel.WARN, "[$clientId] Unsupported command: ${request.command}")
@@ -1026,410 +1143,281 @@ class ProxyServer internal constructor(
         } catch (error: Exception) {
             if (running.get()) log(ProxyLogLevel.ERROR, "[$clientId] Client error", error)
         } finally {
-            activeClientSockets.remove(client)
-            tryClose(client)
-            releaseConnection(clientIp)
-            logMetrics("[$clientId] Connection closed")
+            ticket?.close()
+            if(!handedOff) finishClient(client,lease)
         }
     }
 
     private fun handleTcpConnect(
         client: Socket,
-        input: InputStream,
         output: OutputStream,
         request: Socks5Parser.Request,
-        clientId: String
-    ) {
-        val target = Socket().apply {
-            tcpNoDelay = true
-            keepAlive = true
-            soTimeout = config.socketPollIntervalMs
-        }
-        client.soTimeout = config.socketPollIntervalMs
-
+        clientId: String,
+        lease: SessionLease, ticket: NioRelayPool.Ticket
+    ): Boolean {
+        var target: Socket? = null
         var session: TcpSession? = null
-        // Stage tag travels with the exception so a local stop is never
-        // reported as "the target refused us" (review section 06).
+        var handedOff=false
         var stage = "PRE_CONNECT"
-        activeTargetSockets.add(target)
+        val started = elapsedRealtimeMs()
+        var connectStart: Long? = null
         try {
-            if (!running.get()) throw SocketException("Proxy server is stopping")
+            val socket = SocketChannel.open().socket()
+            target = socket
+            socket.tcpNoDelay = true
+            socket.keepAlive = true
+            val tracked = synchronized(sessionQuotaLock) {
+                if (!running.get()) false else { activeTargetSockets.add(socket); true }
+            }
+            if (!tracked) {
+                log(ProxyLogLevel.DEBUG, "[$clientId] target-dial cancelled before connect")
+                return false
+            }
             stage = "TARGET_CONNECT"
-            val connectStart = elapsedRealtimeMs()
-            target.connect(InetSocketAddress(request.targetHost, request.targetPort), config.connectTimeoutMs)
+            connectStart = elapsedRealtimeMs()
+            targetDial(socket, InetSocketAddress(request.targetHost, request.targetPort), config.connectTimeoutMs)
             val connectMs = elapsedRealtimeMs() - connectStart
             stage = "SESSION_SETUP"
-            session = TcpSession(clientId, client, target)
-            activeTcpSessions.add(session)
-
+            val connected = TcpSession(client, socket, lease)
+            val published = synchronized(sessionQuotaLock) {
+                if (!running.get()) false else { activeTcpSessions.add(connected); true }
+            }
+            if (!published) {
+                log(ProxyLogLevel.DEBUG, "[$clientId] target-dial cancelled after connect elapsed=${connectMs}ms")
+                return false
+            }
+            session = connected
             stage = "REPLY"
             if (!sendReply(output, Socks5Parser.REPLY_SUCCEEDED)) {
-                log(ProxyLogLevel.WARN, "[$clientId] TCP success reply write failed; dropping session")
-                return  // finally closes session + target; no pump is started
+                if (running.get()) log(ProxyLogLevel.WARN, "[$clientId] TCP success reply write failed; dropping session")
+                return false
             }
             log(ProxyLogLevel.DEBUG, "[$clientId] TCP connected to ${request.targetHost}:${request.targetPort} in ${connectMs}ms")
             stage = "STREAM"
-            session.run(input, output)
-        } catch (error: Exception) {
-            val targetFailure = stage == "TARGET_CONNECT" && running.get()
-            val reply = if (session == null) {
-                if (targetFailure) mapConnectErrorToReply(error)
-                else Socks5Parser.REPLY_GENERAL_FAILURE
-            } else null
-            if (reply != null) sendReply(output, reply)
-            if (running.get()) {
-                // One unreachable destination is not a proxy outage. Keep
-                // target-side failures at diagnostic level; only unexpected
-                // errors stay at ERROR (protocol/service faults).
-                val level = if (targetFailure && isOrdinaryTargetFailure(error))
-                    ProxyLogLevel.DEBUG else ProxyLogLevel.ERROR
-                log(
-                    level,
-                    "[$clientId] TCP $stage to ${request.targetHost}:${request.targetPort} failed " +
-                        "(${error.javaClass.simpleName}, running=${running.get()}, REP=$reply)",
-                    error
-                )
+            val a=client.channel ?: throw IOException("client has no SocketChannel")
+            val b=socket.channel ?: throw IOException("target has no SocketChannel")
+            handedOff=ioPool.submitReserved(ticket,a,b,{config.tcpIdleTimeoutMs}) { failure ->
+                if(failure!=null && running.get()) noteIoFailure(failure)
+                connected.close()
             }
+            if(!handedOff && running.get()) log(ProxyLogLevel.WARN,"[$clientId] IO admission unavailable")
+            return handedOff
+        } catch (error: Exception) {
+            val cancelled = !running.get()
+            val targetFailure = stage == "TARGET_CONNECT" && !cancelled
+            val reply = if (!cancelled && session == null) {
+                if (targetFailure) mapConnectErrorToReply(error) else Socks5Parser.REPLY_GENERAL_FAILURE
+            } else null
+            val sent = reply?.let { sendReply(output, it) } ?: false
+            val elapsed = elapsedRealtimeMs() - (connectStart ?: started)
+            val level = if (cancelled || (targetFailure && isOrdinaryTargetFailure(error)))
+                ProxyLogLevel.DEBUG else ProxyLogLevel.ERROR
+            log(level, "[$clientId] TCP $stage to ${request.targetHost}:${request.targetPort} " +
+                "end=${if (cancelled) "cancelled" else if (targetFailure) "target-failure" else "local-failure"} " +
+                "elapsed=${elapsed}ms exception=${error.javaClass.simpleName} REP=$reply sent=$sent", error)
+            return false
         } finally {
-            session?.close() ?: tryClose(target)
-            activeTargetSockets.remove(target)
+            if(!handedOff){session?.close() ?: tryClose(target);target?.let{activeTargetSockets.remove(it)}}
         }
     }
 
     private fun handleUdpAssociate(
         client: Socket,
-        input: InputStream,
         output: OutputStream,
         clientIp: String,
-        clientId: String
-    ) {
+        clientId: String,
+        controlLease: SessionLease, ticket: NioRelayPool.Ticket
+    ): Boolean {
         var association: UdpAssociation? = null
+        var handedOff=false
         val udpReject = reserveUdp(clientIp)
         if (udpReject != null) {
             rejectedConnections.incrementAndGet()
             sendReply(output, Socks5Parser.REPLY_GENERAL_FAILURE)
             log(ProxyLogLevel.WARN, "[$clientId] UDP ASSOCIATE refused: $udpReject")
-            return
+            return false
         }
+        val lease = SessionLease(clientIp, true)
         try {
-            // calling bind() afterwards always threw "Already bound", the runCatching
-            // control-local address, and — belt and braces — always advertise the
             val controlLocal = runCatching { client.localAddress }.getOrNull()
-            val relaySocket = if (controlLocal is java.net.Inet4Address &&
-                !controlLocal.isAnyLocalAddress
-            ) {
-                runCatching {
-                    DatagramSocket(null as java.net.SocketAddress?).apply {
-                        reuseAddress = true
-                        bind(java.net.InetSocketAddress(controlLocal, 0))
-                    }
-                }.getOrNull() ?: DatagramSocket(null as java.net.SocketAddress?)
-                    .apply { bind(java.net.InetSocketAddress(0)) }
-            } else {
-                DatagramSocket(null as java.net.SocketAddress?)
-                    .apply { bind(java.net.InetSocketAddress(0)) }
+            fun bindRelay(address: InetAddress?): DatagramChannel {
+                val ch=DatagramChannel.open()
+                try {
+                    if(address!=null)ch.socket().reuseAddress=true
+                    ch.socket().bind(if(address!=null) InetSocketAddress(address,0) else InetSocketAddress(0))
+                    return ch
+                } catch(e:Exception){ch.close();throw e}
             }
+            val relaySocket=if(controlLocal is java.net.Inet4Address && !controlLocal.isAnyLocalAddress)
+                runCatching{bindRelay(controlLocal)}.getOrElse{bindRelay(null)} else bindRelay(null)
             val bndAddr = if (controlLocal is java.net.Inet4Address &&
                 !controlLocal.isAnyLocalAddress
             ) controlLocal.address else null
             val associationId = udpAssociationSequence.incrementAndGet()
-            association = UdpAssociation(associationId, clientId, relaySocket, clientIp)
-            udpAssociations[associationId] = association
+            val created = try { UdpAssociation(associationId, relaySocket, clientIp, lease, client) }
+            catch (error: Exception) { relaySocket.close(); throw error }
+            association = created
+            udpAssociations[associationId] = created
+            if (!running.get()) return false // finally releases the late association
 
-            if (!sendReply(output, Socks5Parser.REPLY_SUCCEEDED, relaySocket.localPort, bndAddr)) {
-                log(ProxyLogLevel.WARN, "[$clientId] UDP ASSOCIATE reply write failed; dropping association")
-                return  // finally closes the association; no relay is started
+            if (!sendReply(output, Socks5Parser.REPLY_SUCCEEDED, relaySocket.socket().localPort, bndAddr)) {
+                if (running.get()) log(ProxyLogLevel.WARN, "[$clientId] UDP ASSOCIATE reply write failed; dropping association")
+                return false  // finally closes the association; no relay is started
             }
             log(
                 ProxyLogLevel.DEBUG,
-                "[$clientId] [compat] UDP ASSOCIATE reply port ${relaySocket.localPort}" +
+                "[$clientId] [compat] UDP ASSOCIATE reply port ${relaySocket.socket().localPort}" +
                     (if (bndAddr != null)
                         ", BND.ADDR=${controlLocal?.hostAddress} (local address facing this client)"
                     else "(bind failed or not IPv4, falling back to 0.0.0.0)")
             )
             log(
                 ProxyLogLevel.DEBUG,
-                "[$clientId] UDP association #$associationId listening on port ${relaySocket.localPort}"
+                "[$clientId] UDP association #$associationId listening on port ${relaySocket.socket().localPort}"
             )
-            association.start()
-
-            client.soTimeout = config.socketPollIntervalMs
-            while (running.get() && association.isOpen()) {
-                try {
-                    if (input.read() < 0) break
-                } catch (_: SocketTimeoutException) {
-                    // Poll so shutdown and idle cleanup do not depend on control traffic.
-                }
+            val channel=client.channel ?: throw IOException("UDP control has no channel")
+            handedOff=ioPool.submitDatagrams(ticket,channel,created){ failure ->
+                if(failure!=null && running.get()) log(ProxyLogLevel.DEBUG,"[$clientId] UDP control ended: ${failure.javaClass.simpleName}")
+                created.close();finishClient(client,controlLease)
             }
+            return handedOff
         } catch (error: Exception) {
-            if (association == null) sendReply(output, Socks5Parser.REPLY_GENERAL_FAILURE)
+            if (association == null && running.get()) sendReply(output, Socks5Parser.REPLY_GENERAL_FAILURE)
             if (running.get()) log(ProxyLogLevel.ERROR, "[$clientId] UDP association failed", error)
+            return false
         } finally {
-            if (association == null) {
+            if (!handedOff && association == null) {
                 // v1.5.45: the UDP slot was reserved but the association never
                 // started (socket creation threw) — hand the slot back.
-                releaseUdp(clientIp)
-            } else {
+                lease.close()
+            } else if(!handedOff) {
                 association?.close()
             }
         }
     }
 
-    private inner class TcpSession(
-        private val clientId: String,
-        private val client: Socket,
-        private val target: Socket
-    ) {
-        private val closed = AtomicBoolean(false)
-        // idle timer at once. UI-facing timestamps keep wall-clock on purpose.
-        private val lastActivity = AtomicLong(elapsedRealtimeMs())
-
-        fun run(clientInput: InputStream, clientOutput: OutputStream) {
-            val reversePipe = thread(
-                name = "Proxy-Pipe-${pipeSequence.incrementAndGet()}-$clientId",
-                isDaemon = true
-            ) {
-                try {
-                    pipe(target.getInputStream(), clientOutput, "target->client")
-                } catch (error: Exception) {
-                    if (!closed.get()) {
-                        log(ProxyLogLevel.DEBUG, "[$clientId] target->client setup failed: ${error.message}")
-                    }
-                    close()
-                } finally {
-                    try {
-                        client.shutdownOutput()
-                    } catch (_: Exception) {
-                    }
-                }
-            }
-
-            try {
-                pipe(clientInput, target.getOutputStream(), "client->target")
-                try {
-                    target.shutdownOutput()
-                } catch (_: Exception) {
-                }
-
-                while (reversePipe.isAlive && !closed.get()) {
-                    reversePipe.join(config.socketPollIntervalMs.toLong())
-                    closeIfIdle()
-                }
-            } finally {
-                close()
-                reversePipe.join(config.socketPollIntervalMs.toLong().coerceAtMost(1_000L))
-            }
-        }
-
-        private fun pipe(input: InputStream, output: OutputStream, direction: String) {
-            val buffer = ByteArray(64 * 1024)
-            var totalBytes = 0L
-            while (!closed.get()) {
-                val count = try {
-                    input.read(buffer)
-                } catch (_: SocketTimeoutException) {
-                    closeIfIdle()
-                    continue
-                } catch (error: IOException) {
-                    if (!closed.get()) log(ProxyLogLevel.DEBUG, "[$clientId] $direction closed: ${error.message}")
-                    close()
-                    return
-                }
-
-                if (count < 0) break
-                if (count == 0) continue
-                try {
-                    output.write(buffer, 0, count)
-                    output.flush()
-                } catch (error: IOException) {
-                    if (!closed.get()) log(ProxyLogLevel.DEBUG, "[$clientId] $direction write failed: ${error.message}")
-                    close()
-                    return
-                }
-                totalBytes += count
-                lastActivity.set(elapsedRealtimeMs())
-            }
-            if (totalBytes > 0) log(ProxyLogLevel.DEBUG, "[$clientId] $direction transferred ${totalBytes / 1024}KB")
-        }
-
-        private fun closeIfIdle() {
-            val idleMs = elapsedRealtimeMs() - lastActivity.get()
-            if (idleMs >= config.tcpIdleTimeoutMs) {
-                log(ProxyLogLevel.DEBUG, "[$clientId] TCP session idle for ${idleMs / 1000}s; closing")
-                close()
-            }
-        }
-
-        fun close() {
-            if (!closed.compareAndSet(false, true)) return
-            activeTcpSessions.remove(this)
-            activeTargetSockets.remove(target)
-            tryClose(target)
-            tryClose(client)
+    private fun finishClient(client: Socket, lease: SessionLease) {
+        activeClientSockets.remove(client);tryClose(client);lease.close()
+    }
+    private inner class TcpSession(private val client: Socket, private val target: Socket, private val lease: SessionLease) {
+        private val closed=AtomicBoolean(false)
+        fun close(){
+            if(!closed.compareAndSet(false,true))return
+            activeTcpSessions.remove(this);activeTargetSockets.remove(target);tryClose(target)
+            finishClient(client,lease)
         }
     }
 
+    private data class UdpTargetKey(val source: InetSocketAddress, val address: InetAddress, val port: Int)
+    // Independent FD budget: 32 targets per association, 512 per host.
+    private val udpTargetCount=AtomicInteger(0)
+    private val udpDrops=AtomicLong(0)
+    private fun reserveTarget(): Boolean {
+        while(true){val n=udpTargetCount.get();if(n>=512)return false;if(udpTargetCount.compareAndSet(n,n+1))return true}
+    }
+    private data class UdpTarget(val channel: DatagramChannel, val key: SelectionKey, var last: Long)
+    private data class ResolvedUdp(val key: UdpTargetKey,val payload: ByteArray)
     private inner class UdpAssociation(
         private val associationId: Long,
-        private val clientId: String,
-        private val relaySocket: DatagramSocket,
-        internal val clientIp: String
-    ) {
-        private val open = AtomicBoolean(true)
-        private val clientEndpoint = AtomicReference<InetSocketAddress?>(null)
-        private val targetSockets = ConcurrentHashMap<String, DatagramSocket>()
-        // beta1.0.51: ALWAYS remember the source endpoint per target session
-        // global endpoint" made all concurrent ports except the newest never
-        private val targetEndpoints = ConcurrentHashMap<String, InetSocketAddress>()
-        @Volatile var lastActivity = elapsedRealtimeMs()
+        private val relaySocket: DatagramChannel,
+        internal val clientIp: String,
+        private val lease: SessionLease,
+        private val control: Socket
+    ): NioRelayPool.DatagramHandler {
+        private val open=AtomicBoolean(true)
+        @Volatile private var wakeOwner: () -> Unit = {}
+        override fun bindWake(wake: () -> Unit) { wakeOwner=wake }
+        private val targetSockets=HashMap<UdpTargetKey,UdpTarget>()
+        private val resolved=java.util.ArrayDeque<ResolvedUdp>()
+        private var resolving=0
+        private lateinit var attach: (DatagramChannel,(ByteBuffer)->Unit)->SelectionKey
+        @Volatile var lastActivity=elapsedRealtimeMs()
             private set
-
-        init {
-            relaySocket.receiveBufferSize = 128 * 1024
-            relaySocket.sendBufferSize = 128 * 1024
+        init { relaySocket.socket().receiveBufferSize=128*1024;relaySocket.socket().sendBufferSize=128*1024 }
+        @Synchronized override fun register(selector: Selector, attach: (DatagramChannel,(ByteBuffer)->Unit)->SelectionKey) {
+            if(!open.get())throw IOException("UDP association closed")
+            this.attach=attach;attach(relaySocket){buffer->readRelay(buffer)}
         }
-
-        fun isOpen(): Boolean = open.get()
-
-        fun start() {
-            thread(name = "Proxy-UDP-$associationId", isDaemon = true) {
-                val buffer = ByteArray(65_535)
-                try {
-                    while (running.get() && open.get()) {
-                        val packet = DatagramPacket(buffer, buffer.size)
-                        relaySocket.receive(packet)
-                        if (!acceptClientEndpoint(packet)) continue
-
-                        try {
-                            relayPacket(packet, InetSocketAddress(packet.address, packet.port))
-                        } catch (error: Exception) {
-                            if (open.get() && running.get()) {
-                                log(ProxyLogLevel.WARN, "[$clientId] Dropped UDP packet: ${error.message}")
-                            }
+        @Synchronized private fun readRelay(buffer: ByteBuffer) {
+            if(!open.get())return
+            repeat(8) {
+                buffer.clear();val source=relaySocket.receive(buffer) as? InetSocketAddress ?: return
+                if(source.address.hostAddress!=clientIp){udpDrops.incrementAndGet();return@repeat}
+                val n=buffer.position();val data=buffer.array()
+                val header=Socks5Parser.parseUdpHeader(data,n)
+                if(header==null || header.headerLength>=n){udpDrops.incrementAndGet();return@repeat}
+                val payload=data.copyOfRange(header.headerLength,n)
+                lastActivity=elapsedRealtimeMs()
+                if(header.addressType==3) {
+                    // DNS can block: reuse the bounded Dial executor, never
+                    // resolve domain names on the shared Selector worker.
+                    if(resolving+resolved.size>=8){udpDrops.incrementAndGet();return@repeat}
+                    val executor=clientPool ?: return@repeat
+                    resolving++
+                    try { executor.execute {
+                        val address=runCatching{InetAddress.getByName(header.targetHost)}.getOrNull()
+                        synchronized(this) {
+                            resolving--
+                            if(open.get() && address!=null)resolved.add(ResolvedUdp(UdpTargetKey(source,address,header.targetPort),payload))
+                            else if(open.get())udpDrops.incrementAndGet()
+                            Unit
                         }
-                    }
-                } catch (error: SocketException) {
-                    if (open.get() && running.get()) log(ProxyLogLevel.ERROR, "[$clientId] UDP relay socket failed", error)
-                } catch (error: Exception) {
-                    if (open.get() && running.get()) log(ProxyLogLevel.ERROR, "[$clientId] UDP relay failed", error)
-                } finally {
-                    close()
+                        wakeOwner()
+                    } } catch(_:RejectedExecutionException){resolving--;udpDrops.incrementAndGet()}
+                } else {
+                    val address=runCatching{InetAddress.getByName(header.targetHost)}.getOrNull()
+                    if(address==null)udpDrops.incrementAndGet() else sendTarget(UdpTargetKey(source,address,header.targetPort),payload)
                 }
             }
         }
-
-        private fun relayPacket(packet: DatagramPacket, fromEndpoint: InetSocketAddress) {
-            val target = Socks5Parser.parseUdpHeader(packet.data, packet.length)
-            if (target == null || target.headerLength >= packet.length) {
-                throw IOException("malformed SOCKS5 UDP header")
-            }
-
-            val payload = packet.data.copyOfRange(target.headerLength, packet.length)
-            val targetAddress = InetAddress.getByName(target.targetHost)
-            val key = "${targetAddress.hostAddress}:${target.targetPort}"
-            // Always record the target's source endpoint: replies must go
-            // back to the same source, one endpoint per target session.
-            targetEndpoints[key] = fromEndpoint
-            sendToTarget(key, payload, targetAddress, target.targetPort)
-            lastActivity = elapsedRealtimeMs()
+        private fun removeTarget(key:UdpTargetKey) {
+            val old=targetSockets.remove(key)?:return
+            old.key.cancel();runCatching{old.channel.close()};udpTargetCount.decrementAndGet()
         }
-
-        private fun sendToTarget(key: String, payload: ByteArray, address: InetAddress, port: Int) {
-            var lastError: SocketException? = null
-            repeat(2) {
-                val socket = targetSockets[key] ?: createTargetSocket(key)
+        private fun sendTarget(key:UdpTargetKey,payload:ByteArray) {
+            if(!open.get())return
+            var target=targetSockets[key]
+            if(target==null) {
+                if(targetSockets.size>=32 || !reserveTarget()){udpDrops.incrementAndGet();return}
+                var ch:DatagramChannel?=null
                 try {
-                    socket.send(DatagramPacket(payload, payload.size, address, port))
-                    return
-                } catch (error: SocketException) {
-                    lastError = error
-                    targetSockets.remove(key, socket)
-                    socket.close()
-                }
+                    val created=DatagramChannel.open();ch=created
+                    created.socket().receiveBufferSize=128*1024;created.socket().sendBufferSize=128*1024
+                    created.configureBlocking(false);created.connect(InetSocketAddress(key.address,key.port))
+                    val sk=attach(created){buffer->readTarget(key,buffer)}
+                    target=UdpTarget(created,sk,elapsedRealtimeMs());targetSockets[key]=target
+                } catch(_:Exception){runCatching{ch?.close()};udpTargetCount.decrementAndGet();udpDrops.incrementAndGet();return}
             }
-            throw lastError ?: SocketException("Unable to create UDP target socket")
+            try {
+                if(target.channel.write(ByteBuffer.wrap(payload))==payload.size){target.last=elapsedRealtimeMs();lastActivity=target.last}
+                else udpDrops.incrementAndGet()
+            } catch(_:Exception){removeTarget(key);udpDrops.incrementAndGet()}
         }
-
-        private fun acceptClientEndpoint(packet: DatagramPacket): Boolean {
-            val packetIp = packet.address.hostAddress ?: return false
-            if (packetIp != clientIp) {
-                log(ProxyLogLevel.WARN, "[$clientId] Dropped UDP packet from unexpected client $packetIp")
-                return false
-            }
-
-            val incoming = InetSocketAddress(packet.address, packet.port)
-            val known = clientEndpoint.get()
-            if (known == null && clientEndpoint.compareAndSet(null, incoming)) return true
-            if (clientEndpoint.get() == incoming) return true
-
-            // beta1.0.51: other source ports of the SAME client IP are ALWAYS
-            // session by targetEndpoints — never a global endpoint overwrite.
-            return true
+        @Synchronized private fun readTarget(key:UdpTargetKey,buffer:ByteBuffer) {
+            val target=targetSockets[key]?:return
+            if(!open.get())return
+            try { repeat(8) {
+                buffer.clear();val from=target.channel.receive(buffer) as? InetSocketAddress ?: return
+                val n=buffer.position();val header=Socks5Parser.buildUdpHeader(from.address,from.port)
+                if(n+header.size>65507){udpDrops.incrementAndGet();return@repeat}
+                val out=ByteArray(n+header.size);header.copyInto(out);buffer.array().copyInto(out,header.size,0,n)
+                target.last=elapsedRealtimeMs();lastActivity=target.last
+                if(relaySocket.send(ByteBuffer.wrap(out),key.source)!=out.size)udpDrops.incrementAndGet()
+            } } catch(_:Exception){removeTarget(key);udpDrops.incrementAndGet()}
         }
-
-        private fun createTargetSocket(key: String): DatagramSocket {
-            val created = DatagramSocket().apply {
-                soTimeout = config.udpTargetTimeoutMs
-                receiveBufferSize = 128 * 1024
-                sendBufferSize = 128 * 1024
-            }
-            val existing = targetSockets.putIfAbsent(key, created)
-            if (existing != null) {
-                created.close()
-                return existing
-            }
-            startResponseListener(key, created)
-            return created
+        @Synchronized override fun maintain(now:Long) {
+            if(!open.get())return
+            while(resolved.isNotEmpty()){val p=resolved.removeFirst();sendTarget(p.key,p.payload)}
+            targetSockets.entries.filter{now-it.value.last>=2L*config.udpTargetTimeoutMs}.map{it.key}.forEach{removeTarget(it)}
         }
-
-        private fun startResponseListener(key: String, socket: DatagramSocket) {
-            thread(name = "Proxy-UDP-Response-$associationId-${pipeSequence.incrementAndGet()}", isDaemon = true) {
-                val buffer = ByteArray(65_535)
-                // A timeout no longer silently drops: the receive loop just
-                // continues, and only CONSECUTIVE idle windows retire the
-                // socket. Any real
-                var idleWindows = 0
-                try {
-                    while (running.get() && open.get()) {
-                        val packet = DatagramPacket(buffer, buffer.size)
-                        try {
-                            socket.receive(packet)
-                        } catch (_: SocketTimeoutException) {
-                            idleWindows++
-                            if (idleWindows >= 2) break  // ~60s idle → retire
-                            continue
-                        }
-                        idleWindows = 0
-                        // Prefer the recorded target endpoint; fall back to the client endpoint.
-                        val endpoint = targetEndpoints[key] ?: clientEndpoint.get() ?: continue
-                        val header = Socks5Parser.buildUdpHeader(packet.address, packet.port)
-                        val response = ByteArray(header.size + packet.length)
-                        System.arraycopy(header, 0, response, 0, header.size)
-                        System.arraycopy(packet.data, packet.offset, response, header.size, packet.length)
-                        relaySocket.send(DatagramPacket(response, response.size, endpoint.address, endpoint.port))
-                        lastActivity = elapsedRealtimeMs()
-                    }
-                } catch (error: Exception) {
-                    if (open.get() && running.get()) {
-                        log(ProxyLogLevel.DEBUG, "[$clientId] UDP target $key closed: ${error.message}")
-                    }
-                } finally {
-                    targetSockets.remove(key, socket)
-                    socket.close()
-                }
-            }
-        }
-
-        fun close() {
-            if (!open.compareAndSet(true, false)) return
-            // v1.5.45: give the UDP admission slot back exactly once, on every
-            // exit path (control-connection EOF, idle reaper, stop()).
-            releaseUdp(clientIp)
-            udpAssociations.remove(associationId, this)
-            targetSockets.values.toList().forEach { it.close() }
-            targetSockets.clear()
-            targetEndpoints.clear()
-            relaySocket.close()
+        @Synchronized override fun close() {
+            if(!open.compareAndSet(true,false))return
+            try {
+                udpAssociations.remove(associationId,this)
+                targetSockets.keys.toList().forEach{removeTarget(it)};resolved.clear()
+                runCatching{relaySocket.close()};tryClose(control)
+                wakeOwner()
+            } finally {lease.close()}
         }
     }
 
@@ -1441,7 +1429,7 @@ class ProxyServer internal constructor(
                 if (!running.get()) return
             }
             val now = elapsedRealtimeMs()
-            udpAssociations.values.toList().forEach { association ->
+            udpAssociations.values.toTypedArray().forEach { association ->
                 if (now - association.lastActivity >= config.udpIdleTimeoutMs) {
                     log(ProxyLogLevel.DEBUG, "Closing idle UDP association")
                     association.close()
@@ -1477,6 +1465,9 @@ class ProxyServer internal constructor(
             ProxyLogLevel.DEBUG,
             "$prefix (active=${snapshot.activeConnections}, clients=${snapshot.activeByClient}, " +
                 "tcp=${snapshot.activeTcpSessions}, udp=${snapshot.activeUdpAssociations}, " +
+                "coord slots=${snapshot.reservedSlots}/${snapshot.slotLimit}, " +
+                "control-reserved=${snapshot.activeConnections}, udp-subset=${snapshot.udpReservedSlots}, udp-targets=${udpTargetCount.get()}, udp-drops=${udpDrops.get()}, " +
+                "quota-balance=${snapshot.reservedSlots - snapshot.activeConnections}, " +
                 "workers=${snapshot.executorActiveThreads}/${snapshot.executorPoolSize}, " +
                 "rejected=${snapshot.rejectedConnections}" +
                 " [global=${rejectedGlobalLimit.get()}, perClient=${rejectedPerClientLimit.get()}, " +

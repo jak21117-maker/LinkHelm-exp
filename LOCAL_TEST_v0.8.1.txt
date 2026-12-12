@@ -1,0 +1,42 @@
+LinkHelm-exp v0.8.1 local test record (2026-12-11)
+===================================================
+
+Machine: Windows 11 x64, MinGW-w64 g++ 16.2.0 (ucrt), JDK 17.0.20.1,
+Gradle 8.13, android-35 / build-tools 35.0.0.
+
+Windows
+-------
+1. build081_pc.py: 6/6 syntax OK; 8 test binaries + Probe + main EXE linked.
+2. Test run (CWD = source root, WinDivert.dll reachable):
+   selftest 62/62, relay 14/14, coord 15 groups, lane 7 groups,
+   pool 20 groups, event_groups 1, deadline 7 groups, cancel_io 6 groups.
+   All PASS. First pool run tripped the old restart-contract assertion;
+   the test was updated to the new contract (stop clears stale tickets)
+   and re-run green.
+3. Selftest from a foreign CWD fails 3 DLL-dependent cases (environmental,
+   matches the v0.8.0 gate procedure — always run from the source root).
+
+Android
+-------
+1. assembleRelease --no-daemon: BUILD SUCCESSFUL 2m16s, 50 tasks.
+   Deprecation warnings only (NetworkInfo etc., pre-existing).
+2. apksigner sign (debug keystore, same identity since v0.5.0) and
+   verify --print-certs: SHA-256 9e48ba...c4b1, upgrade installs over
+   v0.8.0 directly.
+
+Packaging
+---------
+win64 zip: 12 files (LinkHelmExp.exe, WinDivert.dll/.sys, engine/linkhelm_ics.exe,
+docs + examples) — no LinkHelmProbe (opt-in diagnostics build, unchanged from
+v0.8.0), and no linkhelm.log (the v0.8.0 package had accidentally shipped the
+field log; fixed here).
+source zip: 161 files; SHA256SUMS_v0.8.1.txt manifest covers 160 files.
+SHA256SUMS (root): apk / win64 / source.
+
+NOT done locally (needs real hardware / elevation)
+--------------------------------------------------
+- Driver-level capture/injection (admin required).
+- On-device: Wi-Fi lock effect on screen-off stability, watchdog 2 min
+  resurrect, UDP 900 s idle window, tray v4 menu/restore/TaskbarCreated.
+- Field retry of the exact v0.8.0 failure sequence (phone-side service
+  death mid-session) to confirm the Wi-Fi lock + keepalive changes.

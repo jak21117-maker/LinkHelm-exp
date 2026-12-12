@@ -7,8 +7,12 @@
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="sharedpref" path="linkhelm_prefs.xml"/>
+        <!-- v0.8.1: files/linkhelm_lwip.yml carries the same plaintext
+             credentials — keep it out of backup/transfer as well. -->
+        <exclude domain="file" path="linkhelm_lwip.yml"/>
     </cloud-backup>
     <device-transfer>
         <exclude domain="sharedpref" path="linkhelm_prefs.xml"/>
+        <exclude domain="file" path="linkhelm_lwip.yml"/>
     </device-transfer>
 </data-extraction-rules>

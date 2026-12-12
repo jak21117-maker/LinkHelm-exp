@@ -1,5 +1,7 @@
-// LinkHelmProbe — ONE diagnostic tool for SOCKS5, Fast A/B, health and driver.
+// LinkHelmProbe — ONE diagnostic tool for SOCKS5, health and driver.
 // Subcommand results stay separate: one PASS never hides another FAIL.
+// (v1.0.0: the fast-ab subcommand was removed with the pipelined handshake
+// path it measured — the serial handshake is the only production path.)
 #include "probe_common.h"
 
 #include <cstdio>
@@ -8,7 +10,6 @@
 namespace probe {
 
 void RunSocks5(const Context& ctx, Reporter* rep);
-void RunFastAb(const Context& ctx, Reporter* rep);
 void RunHealth(const Context& ctx, Reporter* rep);
 void RunDriver(const Context& ctx, Reporter* rep);
 
@@ -16,10 +17,9 @@ namespace {
 
 void Usage() {
     std::printf(
-        "LinkHelmProbe v0.6.7 - unified diagnostics (no route/DNS/firewall changes)\n"
+        "LinkHelmProbe v1.0.0 - unified diagnostics (no route/DNS/firewall changes)\n"
         "\n"
         "  LinkHelmProbe.exe socks5   --phone <ip> [--port 8080] [--auth-file f]\n"
-        "  LinkHelmProbe.exe fast-ab  --phone <ip> [--rounds 20] [--auth-file f]\n"
         "  LinkHelmProbe.exe health   --phone <ip> [--auth-file f]\n"
         "  LinkHelmProbe.exe driver   [--phone <ip>]   ( Administrator only )\n"
         "  LinkHelmProbe.exe all      --phone <ip> [--include-driver] [--auth-file f]\n"
@@ -31,12 +31,11 @@ void Usage() {
 }
 
 bool NeedsAuth(const std::string& cmd) {
-    return cmd == "socks5" || cmd == "fast-ab" || cmd == "health" || cmd == "all";
+    return cmd == "socks5" || cmd == "health" || cmd == "all";
 }
 
 void Dispatch(const Context& ctx, Reporter* rep) {
     if (ctx.command == "socks5" || ctx.command == "all") RunSocks5(ctx, rep);
-    if (ctx.command == "fast-ab" || ctx.command == "all") RunFastAb(ctx, rep);
     if (ctx.command == "health" || ctx.command == "all") RunHealth(ctx, rep);
     if (ctx.command == "driver" ||
         (ctx.command == "all" && ctx.include_driver)) RunDriver(ctx, rep);

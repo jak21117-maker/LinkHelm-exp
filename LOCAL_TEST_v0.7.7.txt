@@ -1,0 +1,83 @@
+All listed test commands exited 0. Native Linux only; Android test runs on JVM.
+
+=== g++ portable release: coord_test ===
+PASS health classification (10 checks)
+PASS advisory matrix (2700 cases)
+PASS verified IO window (5 checks)
+PASS gate / caps / release / negative counter (13 checks)
+PASS concurrent cap (12000 attempts, 400 slots)
+PASS concurrent close/release (100 rounds, 800 workers)
+PASS four fixed shadow groups (8 checks)
+PASS TCP phase census
+PASS UDP enqueue-during-flush / atomic READY handoff (100 rounds)
+PASS first TCP fault retained; normal EOF and explicit stop separate
+PASS DNS and UDP terminal reason classification
+PASS bounded TCP terminal ring: FIFO, overflow, 800 concurrent events
+
+=== ASan+UBSan: coord_test ===
+PASS health classification (10 checks)
+PASS advisory matrix (2700 cases)
+PASS verified IO window (5 checks)
+PASS gate / caps / release / negative counter (13 checks)
+PASS concurrent cap (12000 attempts, 400 slots)
+PASS concurrent close/release (100 rounds, 800 workers)
+PASS four fixed shadow groups (8 checks)
+PASS TCP phase census
+PASS UDP enqueue-during-flush / atomic READY handoff (100 rounds)
+PASS first TCP fault retained; normal EOF and explicit stop separate
+PASS DNS and UDP terminal reason classification
+PASS bounded TCP terminal ring: FIFO, overflow, 800 concurrent events
+
+=== g++ portable release: tcp_io_lane_test ===
+PASS 16 real TCP pairs share one event loop; capacity bypass preserves socket
+PASS 16/16 concurrent full-duplex streams, binary payloads, partial writes, EOF and half-close
+PASS failed handoff restores old blocking path before stream bytes
+PASS single-flow RST does not stop other multiplexed sessions
+PASS explicit stop drains lane and rejects late handoff; no reconnect
+PASS same-lane restart: all counters reset and real TCP transfer succeeds
+
+=== ASan+UBSan: tcp_io_lane_test ===
+PASS 16 real TCP pairs share one event loop; capacity bypass preserves socket
+PASS 16/16 concurrent full-duplex streams, binary payloads, partial writes, EOF and half-close
+PASS failed handoff restores old blocking path before stream bytes
+PASS single-flow RST does not stop other multiplexed sessions
+PASS explicit stop drains lane and rejects late handoff; no reconnect
+PASS same-lane restart: all counters reset and real TCP transfer succeeds
+
+=== g++ portable release: deadline_recv_test ===
+PASS delayed DNS length at 1300 ms (1300ms reply)
+PASS fragmented DNS read with >1s inter-fragment delay
+PASS total deadline with partial reply (1499 ms, 1 byte)
+PASS partial reply then EOF, distinct from timeout
+PASS real socket reset, native error=104
+PASS silent pooled link bounded to 3000 ms; fresh reply fits remaining deadline
+PASS explicit stop cancels DNS receive at slice boundary (1001 ms)
+
+=== ASan+UBSan: deadline_recv_test ===
+PASS delayed DNS length at 1302 ms (1300ms reply)
+PASS fragmented DNS read with >1s inter-fragment delay
+PASS total deadline with partial reply (1500 ms, 1 byte)
+PASS partial reply then EOF, distinct from timeout
+PASS real socket reset, native error=104
+PASS silent pooled link bounded to 3000 ms; fresh reply fits remaining deadline
+PASS explicit stop cancels DNS receive at slice boundary (1001 ms)
+
+=== Android/JVM (tests/host_jvm/run.sh) ===
+android/app/src/main/java/com/linkhelm/exp/ProxyServer.kt:1084:13: warning: the value '"TARGET_CONNECT"' assigned to 'var stage: String defined in com.linkhelm.exp.ProxyServer.handleTcpConnect' is never used
+            stage = "TARGET_CONNECT"
+            ^
+android/app/src/main/java/com/linkhelm/exp/ProxyServer.kt:1088:13: warning: the value '"SESSION_SETUP"' assigned to 'var stage: String defined in com.linkhelm.exp.ProxyServer.handleTcpConnect' is never used
+            stage = "SESSION_SETUP"
+            ^
+android/app/src/main/java/com/linkhelm/exp/ProxyServer.kt:1200:28: warning: unnecessary safe call on a non-null receiver of type ProxyServer.UdpAssociation?
+                association?.close()
+                           ^
+PASS auth rejection releases slot
+PASS four concurrent SOCKS5 TCP echo sessions
+PASS two UDP associations and shared 8-slot accounting
+PASS cap rejects new connection; existing TCP and UDP stay usable
+PASS TCP and UDP drain to zero
+PASS fresh SOCKS5 connection after drain
+PASS local I/O multiplexing: one Selector, four independent SOCKS5 streams
+PASS explicit host stop releases live slot
+PASS 10 mixed TCP/UDP admission rounds (120 competing attempts, per-client cap 8; primary + secondary, all drain)

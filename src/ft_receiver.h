@@ -30,6 +30,7 @@ public:
 
     void Start();
     void Stop();
+    void RequestStop() { running_.store(false); }
     bool Running() const { return running_.load(); }
     void SetSaveDir(const std::wstring& d) { save_dir_ = d; }
     // one-shot: accept ONE file then keep pairing-only
@@ -45,7 +46,6 @@ private:
     StatusFn status_;
     std::atomic<bool> running_{false};
     std::atomic<bool> armed_{false};   // true -> accept AUTH/OFFER
-    void* sock_ = nullptr;             // listen socket
     void* thread_ = nullptr;
 };
 

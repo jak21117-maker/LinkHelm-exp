@@ -78,14 +78,16 @@ object HostCredentials {
 
 class HostService : Service() {
 
-    private var proxyServer: ProxyServer? = null
+    @Volatile private var proxyServer: ProxyServer? = null
     private var pendingServer: ProxyServer? = null
-    /** v0.6.6: single authenticated LH-Mux session host (TCP/DNS/UDP channels). */
-    private var muxHostServer: MuxHostServer? = null
+    // v1.0.0: the data plane is ProxyServer (SOCKS5) + NioRelayPool (IO
+    // groups) + the dial executor — the Pump threads, LH-Mux host and the
+    // pipelined handshake era are fully gone.
     @Volatile
     private var httpProxyServer: HttpProxyServer? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var wifiLockMode = -1   // v0.8.1: mode of the currently held lock
 
     private lateinit var p2pManager: WifiP2pManager
     private lateinit var p2pChannel: WifiP2pManager.Channel
@@ -102,14 +104,35 @@ class HostService : Service() {
     private val stateEpoch = AtomicLong(0)
     private val stateHandler = Handler(Looper.getMainLooper())
 
+    // Group transitions and resource publication are main-looper owned.
+    private fun isCurrent(epoch: Long): Boolean =
+        epoch == stateEpoch.get() && isServiceRunning && !userStopped && liveInstance === this
+
+    private fun postCurrent(epoch: Long, action: () -> Unit) {
+        stateHandler.post { if (isCurrent(epoch)) action() }
+    }
+
+    private fun staleGroupCreated(epoch: Long): Boolean {
+        if (isCurrent(epoch)) return false
+        // OS createGroup requests cannot be cancelled by dropping a callback.
+        // Remove a late-created group only if sharing is still OFF.
+        if (userStopped && !isSharingFlagSet(applicationContext)) {
+            Log.w("HostService", "Late group creation after STOP; requesting removal")
+            runCatching { p2pManager.removeGroup(p2pChannel, null) }
+        }
+        return true
+    }
+
     private var p2pRecoveryReceiver: BroadcastReceiver? = null
 
     companion object {
-        var isServiceRunning = false
+        @Volatile var isServiceRunning = false
 
         // One diagnostic probe at a time across restarts; a late probe must
         // never publish into a new session.
         private val dnsProbeActive = AtomicBoolean(false)
+        private val drainingSocks = java.util.concurrent.ConcurrentHashMap.newKeySet<ProxyServer>()
+        private val drainingHttp = java.util.concurrent.ConcurrentHashMap.newKeySet<HttpProxyServer>()
 
         // start/stop, only the manual toggle"). Null when sharing is off — then the pref
         @Volatile
@@ -130,7 +153,9 @@ class HostService : Service() {
         }
 
         // minutes of dead air, so a watchdog that only fires after that is
-        private const val WATCHDOG_INTERVAL_MS = 3 * 60 * 1000L
+        // v0.8.1: 3 min -> 2 min. "后台经常自动关闭" field reports: every
+        // minute of watchdog latency is a minute the PC side sits link-lost.
+        private const val WATCHDOG_INTERVAL_MS = 2 * 60 * 1000L
         private const val WATCHDOG_REQUEST_CODE = 1001
 
         /** v0.6.1: single cancellable onTaskRemoved resume slot (replaces the
@@ -183,10 +208,12 @@ class HostService : Service() {
             val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
             val pi = DebugUtils.restartPendingIntent(
                 context.applicationContext, RESUME_REQUEST_CODE,
-                Intent(context.applicationContext, HostService::class.java),
+                Intent(context.applicationContext, HostService::class.java).apply { action = "RESTORE" },
             )
             try {
                 am.cancel(pi)
+                am.cancel(DebugUtils.restartPendingIntent(context.applicationContext, RESUME_REQUEST_CODE,
+                    Intent(context.applicationContext, HostService::class.java)))
             } catch (_: Exception) {
             }
         }
@@ -289,7 +316,8 @@ class HostService : Service() {
 
     /** v1.5.0: live turbo resize on the running proxy (no share restart). */
     private fun applyTurbo(enabled: Boolean) {
-        proxyServer?.applyTurboMode(enabled)
+        (proxyServer ?: pendingServer)?.applyTurboMode(enabled)
+        updateWifiPerformanceLock(enabled)
     }
 
     /** v1.5.43: live SOCKS5 credential update on the running proxy (no share restart). */
@@ -348,7 +376,7 @@ class HostService : Service() {
         }
 
         if (intent?.action == "REDETECT") {
-            if (isServiceRunning && endpointState.status != STATUS_SOCKS_READY &&
+            if (isServiceRunning && !userStopped && endpointState.status != STATUS_GROUP_CREATING && endpointState.status != STATUS_SOCKS_READY &&
                 endpointState.status != STATUS_BINDING
             ) {
                 Log.i("HostService", "REDETECT requested; re-evaluating P2P endpoint")
@@ -368,6 +396,14 @@ class HostService : Service() {
             return START_STICKY
         }
 
+        if (intent?.action != "START" && !isSharingFlagSet(this)) {
+            Log.i("HostService", "Ignored stale restore without live sharing intent")
+            startForegroundCompat(createNotification("Sharing stopped"))
+            userStopped = true
+            stopForeground(true)
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         val notification = createNotification("Host is active")
 
         if (isServiceRunning) {
@@ -378,6 +414,9 @@ class HostService : Service() {
             return START_STICKY
         }
 
+        userStopped = false
+        registerP2pRecoveryReceiver()
+        stateEpoch.incrementAndGet()
         isServiceRunning = true
         prefs.edit().putBoolean("host_is_running_flag", true).apply()
 
@@ -402,49 +441,55 @@ class HostService : Service() {
 
     @SuppressLint("MissingPermission")
     private fun setupWifiDirectGroup() {
+        val epoch = stateEpoch.get()
         // v1.3 fix: do not unconditionally tear down an existing group. If we are
         // already the group owner and the group looks usable, reuse it. This avoids
         p2pManager.requestGroupInfo(p2pChannel) { group ->
+            if (!isCurrent(epoch)) return@requestGroupInfo
             if (group != null && group.isGroupOwner) {
                 val prefs = getSharedPreferences("linkhelm_prefs", MODE_PRIVATE)
                 val wantSsid = prefs.getString("wifi_ssid", DEFAULT_SSID) ?: DEFAULT_SSID
                 val wantPass = prefs.getString("wifi_password", null)
                 val sameSsid = group.networkName == wantSsid
-                // getPassphrase() needs API 28; the custom-config group path itself
-                // is Q+ only, so on older systems SSID equality is the whole check.
-                val samePass = wantPass == null ||
-                    Build.VERSION.SDK_INT < Build.VERSION_CODES.P ||
-                    group.passphrase == wantPass
+                // v0.8.1: WifiP2pGroup.getPassphrase() has been public since
+                // the early APIs (verified against the AOSP SDK sources) —
+                // the < P short-circuit let a password-only change reuse the
+                // stale group, so clients connected with the UI's new
+                // password and always failed.
+                val samePass = wantPass == null || group.passphrase == wantPass
                 if (sameSsid && samePass) {
                     Log.i("HostService", "Reusing existing P2P group ${group.networkName}")
                     startProxyForGroup()
                 } else {
                     Log.i("HostService", "Saved settings differ from live group (${group.networkName}); recreating group")
-                    recreateGroup()
+                    recreateGroup(epoch)
                 }
                 return@requestGroupInfo
             }
-            recreateGroup()
+            recreateGroup(epoch)
         }
     }
 
-    private fun recreateGroup() {
+    private fun recreateGroup(epoch: Long) {
+        if (!isCurrent(epoch)) return
         p2pManager.removeGroup(p2pChannel, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
-                createGroupWithPassword()
+                if (isCurrent(epoch)) createGroupWithPassword(epoch)
             }
             override fun onFailure(reason: Int) {
+                if (!isCurrent(epoch)) return
                 // removeGroup can fail while a previous teardown is still settling
                 // (Busy) — retry the create after a short delay instead of stacking
                 // a create on a half-live group.
                 Log.w("HostService", "removeGroup failed ($reason); retrying create in 1.5s")
-                stateHandler.postDelayed({ createGroupWithPassword() }, 1500)
+                stateHandler.postDelayed({ if (isCurrent(epoch)) createGroupWithPassword(epoch) }, 1500)
             }
         })
     }
 
     @SuppressLint("MissingPermission")
-    private fun createGroupWithPassword() {
+    private fun createGroupWithPassword(epoch: Long) {
+        if (!isCurrent(epoch)) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             try {
                 val prefs = getSharedPreferences("linkhelm_prefs", MODE_PRIVATE)
@@ -463,11 +508,12 @@ class HostService : Service() {
                     override fun onSuccess() {
                         // createGroup onSuccess only means the request was accepted.
                         // The real READY state comes from the proxy bind + self-test below.
-                        startProxyForGroup()
+                        if (!staleGroupCreated(epoch)) startProxyForGroup()
                     }
                     override fun onFailure(reason: Int) {
+                        if (!isCurrent(epoch)) return
                         Log.e("HostService", "Config Group failed ($reason), trying legacy...")
-                        createLegacyGroup()
+                        createLegacyGroup(epoch)
                     }
                 })
                 return
@@ -475,16 +521,18 @@ class HostService : Service() {
                 Log.e("HostService", "Builder error: ${e.message}")
             }
         }
-        createLegacyGroup()
+        createLegacyGroup(epoch)
     }
 
     @SuppressLint("MissingPermission")
-    private fun createLegacyGroup() {
+    private fun createLegacyGroup(epoch: Long) {
+        if (!isCurrent(epoch)) return
         p2pManager.createGroup(p2pChannel, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
-                startProxyForGroup()
+                if (!staleGroupCreated(epoch)) startProxyForGroup()
             }
             override fun onFailure(reason: Int) {
+                if (!isCurrent(epoch)) return
                 publishEndpoint("FAILED:GROUP_CREATE_FAILED")
                 updateNotification("✗ GROUP_CREATE_FAILED ($reason)")
             }
@@ -497,6 +545,7 @@ class HostService : Service() {
      * WifiP2pGroup.getInterface(), not from peer APIs that may be null.
      */
     private fun startProxyForGroup() {
+        if (!isServiceRunning || userStopped || liveInstance !== this || pendingServer != null || proxyServer != null) return
         val epoch = stateEpoch.incrementAndGet()
         publishEndpoint(STATUS_GROUP_READY)
         waitForP2pAddressAndBind(epoch, attempt = 0)
@@ -522,24 +571,25 @@ class HostService : Service() {
             // worker; bindProxy itself is thread-safe (it only publishes state).
             thread(name = "HostService-AddrResolve", isDaemon = true) {
                 val localIp = findBoundP2pIpv4(ifaceName)
-                if (epoch != stateEpoch.get() || !isServiceRunning) return@thread
-                if (localIp == null) {
-                    if (attempt < MAX_IP_WAIT_ATTEMPTS) {
-                        Log.i("HostService", "P2P interface $ifaceName has no IPv4 yet (attempt ${attempt + 1}/$MAX_IP_WAIT_ATTEMPTS)")
-                        publishEndpoint(STATUS_WAITING_FOR_IP, iface = ifaceName)
-                        stateHandler.postDelayed({ waitForP2pAddressAndBind(epoch, attempt + 1) }, IP_RETRY_INTERVAL_MS)
-                    } else if (attempt < MAX_IP_WAIT_ATTEMPTS + BACKOFF_INTERVALS_MS.size) {
-                        val backoffMs = BACKOFF_INTERVALS_MS[attempt - MAX_IP_WAIT_ATTEMPTS]
-                        publishEndpoint(STATUS_WAITING_FOR_IP, iface = ifaceName, reason = "P2P_IP_PENDING")
-                        stateHandler.postDelayed({ waitForP2pAddressAndBind(epoch, attempt + 1) }, backoffMs)
-                    } else {
-                        // v1.3.1: the group IS formed (we are group owner) — never fail
-                        Log.w("HostService", "P2P IPv4 unresolved on '$ifaceName' after retries; binding wildcard anyway")
-                        bindProxy(epoch, ifaceName, null)
+                postCurrent(epoch) {
+                    if (localIp == null) {
+                        if (attempt < MAX_IP_WAIT_ATTEMPTS) {
+                            Log.i("HostService", "P2P interface $ifaceName has no IPv4 yet (attempt ${attempt + 1}/$MAX_IP_WAIT_ATTEMPTS)")
+                            publishEndpoint(STATUS_WAITING_FOR_IP, iface = ifaceName)
+                            stateHandler.postDelayed({ waitForP2pAddressAndBind(epoch, attempt + 1) }, IP_RETRY_INTERVAL_MS)
+                        } else if (attempt < MAX_IP_WAIT_ATTEMPTS + BACKOFF_INTERVALS_MS.size) {
+                            val backoffMs = BACKOFF_INTERVALS_MS[attempt - MAX_IP_WAIT_ATTEMPTS]
+                            publishEndpoint(STATUS_WAITING_FOR_IP, iface = ifaceName, reason = "P2P_IP_PENDING")
+                            stateHandler.postDelayed({ waitForP2pAddressAndBind(epoch, attempt + 1) }, backoffMs)
+                        } else {
+                            // v1.3.1: the group IS formed (we are group owner) — never fail
+                            Log.w("HostService", "P2P IPv4 unresolved on '$ifaceName' after retries; binding wildcard anyway")
+                            bindProxy(epoch, ifaceName, null)
+                        }
+                        return@postCurrent
                     }
-                    return@thread
+                    bindProxy(epoch, ifaceName, localIp)
                 }
-                bindProxy(epoch, ifaceName, localIp)
             }
         }
     }
@@ -558,8 +608,16 @@ class HostService : Service() {
      * then any-interface scan for the standard 192.168.49.x GO subnet, then the
      * canonical GO address fallback).
      */
-    private fun bindProxy(epoch: Long, ifaceName: String?, ip: String?) {
-        if (epoch != stateEpoch.get() || !isServiceRunning) return
+    private fun bindProxy(epoch: Long, ifaceName: String?, ip: String?, drainAttempt: Int = 0) {
+        if (!isCurrent(epoch) || pendingServer != null || proxyServer != null) return
+        drainingSocks.toTypedArray().forEach { if (it.awaitStopped(0)) drainingSocks.remove(it) }
+        drainingHttp.toTypedArray().forEach { if (it.awaitStopped(0)) drainingHttp.remove(it) }
+        if (drainingSocks.isNotEmpty() || drainingHttp.isNotEmpty()) {
+            if (drainAttempt >= 60) { failProxy(epoch, "PREVIOUS_OWNER_DRAINING", "old workers still live"); return }
+            publishEndpoint(STATUS_BINDING, reason = "PREVIOUS_OWNER_DRAINING")
+            stateHandler.postDelayed({ bindProxy(epoch, ifaceName, ip, drainAttempt + 1) }, 500L)
+            return
+        }
         val displayIp = ip ?: findP2pIpv4OnAnyInterface() ?: CANONICAL_GO_ADDRESS
         publishEndpoint(STATUS_BINDING, ip = displayIp, iface = ifaceName)
         val turboMode = getSharedPreferences("linkhelm_prefs", MODE_PRIVATE)
@@ -588,137 +646,128 @@ class HostService : Service() {
         if (turboMode) server.applyTurboMode(true)
         server.start()
         Log.i("HostService", "Proxy binding 0.0.0.0:${config.port}, display=$displayIp on iface ${ifaceName ?: "?"} (epoch=$epoch)")
-        // v0.6.6: the mux listener is a non-fatal companion — a bind failure
-        // never downgrades the proven SOCKS5 path. Same credentials, same
-        // Wi-Fi Direct allow-list, one authenticated session per PC.
-        val mux = MuxHostServer(
-            MuxHostServer.Config(
-                port = 1084,
-                allowedClientRanges = listOf("127.0.0.0/8", cidrFor(displayIp)),
-                user = socksUser,
-                pass = socksPass
-            ),
-            { level, msg -> AndroidProxyLogger.log(level, msg, null) }
-        )
-        mux.start()
-        muxHostServer = mux
+        // v1.0.0: no companion listener exists — the LH-Mux 1084 socket, its
+        // extra session and its handshake were removed with the mux backend.
+        // SOCKS5 readiness alone publishes READY.
         thread(name = "HostService-ProxyWatch", isDaemon = true) {
             val bound = server.awaitStarted(BIND_TIMEOUT_MS)
-            if (epoch != stateEpoch.get() || !isServiceRunning) {
-                server.stop()
-                return@thread
-            }
-            if (!bound) {
-                server.stop()
-                pendingServer = null
-                failProxy(epoch, "PROXY_BIND_FAILED", "addr=0.0.0.0:${config.port} iface=$ifaceName")
-                return@thread
-            }
-            // Self-test against loopback: with a wildcard bind the loopback is always
-            // refuse on some devices; only fail after the retry also errors.
-            var handshakeError = socksSelfTest("127.0.0.1", config.port, config.socksUser, config.socksPass)
-            if (handshakeError != null && epoch == stateEpoch.get() && isServiceRunning) {
-                Thread.sleep(200)
+            if (!isCurrent(epoch)) { server.stop(); return@thread }
+            var handshakeError: String? = null
+            if (bound) {
                 handshakeError = socksSelfTest("127.0.0.1", config.port, config.socksUser, config.socksPass)
+                if (handshakeError != null && isCurrent(epoch)) {
+                    Thread.sleep(200)
+                    handshakeError = socksSelfTest("127.0.0.1", config.port, config.socksUser, config.socksPass)
+                }
             }
-            if (epoch != stateEpoch.get() || !isServiceRunning) {
-                server.stop()
-                return@thread
-            }
-            if (handshakeError != null) {
-                server.stop()
+            val error = handshakeError
+            stateHandler.post {
+                if (!isCurrent(epoch) || pendingServer !== server) {
+                    server.stop()
+                    return@post
+                }
+                if (!bound || error != null) {
+                    failProxy(epoch, if (!bound) "PROXY_BIND_FAILED" else "SOCKS_HANDSHAKE_FAILED",
+                        error ?: "addr=0.0.0.0:${config.port} iface=$ifaceName")
+                    return@post
+                }
                 pendingServer = null
-                failProxy(epoch, "SOCKS_HANDSHAKE_FAILED", handshakeError)
+                proxyServer = server
+                FileTransferLive.sync(this)
+                publishEndpoint(STATUS_SOCKS_READY, ip = displayIp, port = config.port, iface = ifaceName)
+                Log.i("HostService", "SOCKS_READY on 0.0.0.0:${config.port} (epoch=$epoch)")
+                updateNotification("✓ Sharing Active ($displayIp:${config.port})")
+                startHttpProxyForEpoch(epoch, displayIp, server)
+                startProxyMonitors(epoch, server, config)
+            }
+        }
+    }
+
+    private fun startProxyMonitors(epoch: Long, server: ProxyServer, config: ProxyServer.Config) {
+        // filtering is display-only (control plane only, data plane untouched).
+        thread(name = "Client-Monitor", isDaemon = true) {
+            while (isCurrent(epoch) && proxyServer === server) {
+                val roster = server.clientSnapshot().filter { snap ->
+                    !snap.ip.startsWith("127.") && snap.ip != CANONICAL_GO_ADDRESS
+                }
+                postCurrent(epoch) { if (proxyServer === server) publishClients(roster) }
+                try {
+                    Thread.sleep(5_000)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+        }
+
+        // v1.4.81 bugfix: a single DNS attempt with a 5s timeout was too brittle — one packet
+        // dropped by cellular UDP QoS showed a red cross. Now it retries with the next candidate; only all-fail counts as failure.
+        thread(name = "UDP-SelfTest", isDaemon = true) {
+            val prefs = getSharedPreferences("linkhelm_prefs", MODE_PRIVATE)
+            fun enabled() = prefs.getBoolean("udp_auto_probe", true)
+            if (epoch != stateEpoch.get() || !isServiceRunning) return@thread
+            if (!enabled()) {
+                postCurrent(epoch) { publishUdpStatus(L10n.tr("Auto probe disabled", "自动检测已关闭")) }
                 return@thread
             }
-            pendingServer = null
-            proxyServer = server
-            FileTransferLive.sync(this)
-            // v1.4.0: independent HTTP proxy module (iPhone proxy-free / no-VPN clients).
-            // Non-fatal: its failure never downgrades the SOCKS5 session.
-            val httpPort = startHttpProxyLocked(epoch, displayIp, server)
-            publishEndpoint(STATUS_SOCKS_READY, ip = displayIp, port = config.port, iface = ifaceName, httpPort = httpPort)
-            Log.i("HostService", "SOCKS_READY on 0.0.0.0:${config.port} (display=$displayIp, iface=${ifaceName ?: "?"}, httpProxy=$httpPort)")
-            updateNotification("✓ Sharing Active ($displayIp:${config.port})")
-
-            // filtering is display-only (control plane only, data plane untouched).
-            thread(name = "Client-Monitor", isDaemon = true) {
-                while (epoch == stateEpoch.get() && isServiceRunning && proxyServer === server) {
-                    val roster = server.clientSnapshot().filter { snap ->
-                        !snap.ip.startsWith("127.") && snap.ip != CANONICAL_GO_ADDRESS
+            if (!dnsProbeActive.compareAndSet(false, true)) return@thread
+            try {
+                postCurrent(epoch) { publishUdpStatus(L10n.tr("Probing... (one UDP ASSOCIATE, first success wins)", "检测中…（单个 UDP 关联，任一候选成功即过）")) }
+                val success = UpstreamNetworkManager.deepProbe(
+                    "127.0.0.1", config.port,
+                    user = config.socksUser, pass = config.socksPass,
+                    cancelled = { epoch != stateEpoch.get() || !isServiceRunning || !enabled() }
+                )
+                val stale = epoch != stateEpoch.get() || !isServiceRunning || !enabled()
+                if (!stale) {
+                    val status = if (success != null) {
+                        L10n.tr("OK (via UDP relay to $success:53, connectivity diagnostics only)", "✓ 正常（经 UDP 中继到 $success:53，仅用于连通性诊断）")
+                    } else {
+                        L10n.tr("Failed: all candidates unreachable", "✗ 失败：所有候选均不可达")
                     }
-                    publishClients(roster)
-                    try {
-                        Thread.sleep(3_000)
-                    } catch (_: InterruptedException) {
-                        break
-                    }
+                    postCurrent(epoch) { publishUdpStatus(status) }
+                    Log.i("HostService", "UDP self-test: $status")
                 }
-            }
-
-            // v1.4.81 bugfix: a single DNS attempt with a 5s timeout was too brittle — one packet
-            // dropped by cellular UDP QoS showed a red cross. Now it retries with the next candidate; only all-fail counts as failure.
-            thread(name = "UDP-SelfTest", isDaemon = true) {
-                val prefs = getSharedPreferences("linkhelm_prefs", MODE_PRIVATE)
-                fun enabled() = prefs.getBoolean("udp_auto_probe", true)
-                if (epoch != stateEpoch.get() || !isServiceRunning) return@thread
-                if (!enabled()) {
-                    publishUdpStatus(L10n.tr("Auto probe disabled", "自动检测已关闭"))
-                    return@thread
-                }
-                if (!dnsProbeActive.compareAndSet(false, true)) return@thread
-                try {
-                    publishUdpStatus(L10n.tr("Probing... (one UDP ASSOCIATE, first success wins)", "检测中…（单个 UDP 关联，任一候选成功即过）"))
-                    val success = UpstreamNetworkManager.deepProbe(
-                        "127.0.0.1", config.port,
-                        user = config.socksUser, pass = config.socksPass,
-                        cancelled = { epoch != stateEpoch.get() || !isServiceRunning || !enabled() }
-                    )
-                    val stale = epoch != stateEpoch.get() || !isServiceRunning || !enabled()
-                    if (!stale) {
-                        val status = if (success != null) {
-                            L10n.tr("OK (via UDP relay to $success:53, connectivity diagnostics only)", "✓ 正常（经 UDP 中继到 $success:53，仅用于连通性诊断）")
-                        } else {
-                            L10n.tr("Failed: all candidates unreachable", "✗ 失败：所有候选均不可达")
-                        }
-                        publishUdpStatus(status)
-                        Log.i("HostService", "UDP self-test: $status")
-                    }
-                } finally {
-                    dnsProbeActive.set(false)
-                }
+            } finally {
+                dnsProbeActive.set(false)
             }
         }
     }
 
     /**
      * Starts the independent HTTP proxy on 8081 for clients that use their native
-     * Wi-Fi manual-proxy setting (iOS has no SOCKS option). Returns the listening
-     * port, or -1 if the module could not start (SOCKS session is unaffected).
+     * Wi-Fi manual-proxy setting (iOS has no SOCKS option). Publishes the port
+     * only for the active epoch; failure does not affect SOCKS.
      */
-    private fun startHttpProxyLocked(epoch: Long, displayIp: String, socksServer: ProxyServer): Int {
-        if (epoch != stateEpoch.get() || !isServiceRunning) return -1
-        return try {
+    private fun startHttpProxyForEpoch(epoch: Long, displayIp: String, socksServer: ProxyServer) {
+        if (!isCurrent(epoch) || proxyServer !== socksServer) return
+        try {
             val httpProxy = HttpProxyServer(
-                port = HTTP_PROXY_PORT,
-                bindAddress = "0.0.0.0",
+                port = HTTP_PROXY_PORT, bindAddress = "0.0.0.0",
                 allowedClientRanges = listOf("127.0.0.0/8", cidrFor(displayIp)),
-                // v1.4.4: kicked devices are denied here too. The set instance is
-                // shared, so kicks issued after this call are also enforced.
-                blockedClients = socksServer.blockedClientsView()
+                blockedClients = socksServer.blockedClientsView(),
+                sharedIo = socksServer.ioPool
             )
-            httpProxy.start()
-            if (!httpProxy.awaitStarted(2_000L) || httpProxy.listeningPort <= 0) {
-                Log.w("HostService", "HTTP proxy module failed to start (non-fatal); SOCKS path unaffected")
-                httpProxy.stop()
-                return -1
-            }
             httpProxyServer = httpProxy
-            Log.i("HostService", "HTTP proxy ready on 0.0.0.0:${httpProxy.listeningPort} (iPhone proxy-free)")
-            httpProxy.listeningPort
+            httpProxy.start()
+            thread(name = "HostService-HttpWatch", isDaemon = true) {
+                val bound = httpProxy.awaitStarted(2_000L) && httpProxy.listeningPort > 0
+                stateHandler.post {
+                    if (!isCurrent(epoch) || httpProxyServer !== httpProxy) {
+                        httpProxy.stop()
+                    } else if (bound) {
+                        observableEndpoint.value = observableEndpoint.value.copy(httpPort = httpProxy.listeningPort)
+                    } else {
+                        httpProxyServer = null
+                        drainingHttp.add(httpProxy)
+                        httpProxy.stop()
+                        Log.w("HostService", "HTTP proxy not ready; SOCKS path unaffected")
+                    }
+                }
+            }
         } catch (error: Throwable) {
+            httpProxyServer?.let { drainingHttp.add(it); it.stop() }
+            httpProxyServer = null
             Log.w("HostService", "HTTP proxy module error (non-fatal): ${error.message}")
-            -1
         }
     }
 
@@ -731,7 +780,7 @@ class HostService : Service() {
     }
 
     private fun failProxy(epoch: Long, code: String, detail: String) {
-        if (epoch != stateEpoch.get()) return
+        if (!isCurrent(epoch)) return
         Log.e("HostService", "Proxy start failed: $code ($detail)")
         publishEndpoint("FAILED:$code")
         stopProxyLocked()
@@ -739,14 +788,25 @@ class HostService : Service() {
     }
 
     private fun stopProxyLocked() {
-        muxHostServer?.stop()
-        muxHostServer = null
-        proxyServer?.stop()
-        pendingServer?.stop()
-        httpProxyServer?.stop()
+        val servers = listOfNotNull(proxyServer, pendingServer).distinct()
+        val http = httpProxyServer
         httpProxyServer = null
         proxyServer = null
         pendingServer = null
+        servers.forEach { drainingSocks.add(it); it.stop() }
+        http?.let { drainingHttp.add(it); it.stop() }
+        if (servers.isNotEmpty() || http != null) thread(name = "HostService-Drain", isDaemon = true) {
+            servers.forEach {
+                val drained = it.awaitStopped(8_000L)
+                if (drained) drainingSocks.remove(it)
+                Log.i("HostService", "SOCKS owner drain=" + if (drained) "complete" else "pending (workers still live)")
+            }
+            http?.let {
+                val drained = it.awaitStopped(8_000L)
+                if (drained) drainingHttp.remove(it)
+                Log.i("HostService", "HTTP owner drain=" + if (drained) "complete" else "pending (workers still live)")
+            }
+        }
     }
 
     private fun cidrFor(ip: String): String {
@@ -841,6 +901,7 @@ class HostService : Service() {
         val savedBand = prefs.getInt("last_wifi_band", preferredBand)
 
         val restartIntent = Intent(applicationContext, HostService::class.java).apply {
+            action = "RESTORE"
             putExtra("WIFI_BAND", savedBand)
         }
 
@@ -890,15 +951,39 @@ class HostService : Service() {
             wakeLock?.acquire()
         }
 
+        updateWifiPerformanceLock(getSharedPreferences("linkhelm_prefs",MODE_PRIVATE).getBoolean("turbo_mode",false))
+    }
+
+    private fun updateWifiPerformanceLock(enabled: Boolean) {
+        // v0.8.1 (link-stability fix): hold a Wi-Fi lock in NORMAL mode too.
+        // v0.7.13 removed the lock for normal mode, and with the screen off
+        // the Wi-Fi Direct interface then went into deep power save — the
+        // Windows field log showed whole bursts of connection resets
+        // (WSA 10054) and dial timeouts (WSA 10060) whenever the phone
+        // display went dark ("连接差 / IO 半关闭"). NORMAL now holds
+        // WIFI_MODE_FULL (beacon-level sleep only, no latency escalation);
+        // turbo keeps the previous LOW_LATENCY / HIGH_PERF modes.
+        if (!isServiceRunning) {
+            wifiLock?.let { if (it.isHeld) it.release() }
+            wifiLock = null
+            wifiLockMode = -1
+            return
+        }
         val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        // between packets — the main source of the "i/o timeout" blips clients saw.
-        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
-            WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-        else
-            WifiManager.WIFI_MODE_FULL_HIGH_PERF
-        if (wifiLock?.isHeld != true) {
-            wifiLock = wm.createWifiLock(mode, "LinkHelm::WifiLock")
+        val mode = when {
+            enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ->
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            enabled -> WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            else -> WifiManager.WIFI_MODE_FULL
+        }
+        if (wifiLock?.isHeld != true || wifiLockMode != mode) {
+            wifiLock?.let { if (it.isHeld) it.release() }
+            wifiLock = wm.createWifiLock(mode, "LinkHelm::WifiLock").apply {
+                setReferenceCounted(false)
+            }
             wifiLock?.acquire()
+            wifiLockMode = mode
+            Log.i("HostService", "Wi-Fi lock held (mode=$mode turbo=$enabled)")
         }
     }
 
@@ -907,7 +992,12 @@ class HostService : Service() {
         stateHandler.removeCallbacksAndMessages(null)
         stopProxyLocked()
         resetEndpoint()
-        p2pManager.removeGroup(p2pChannel, null)
+        runCatching {
+            p2pManager.removeGroup(p2pChannel, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() { Log.i("HostService", "P2P group removal accepted") }
+                override fun onFailure(reason: Int) { Log.w("HostService", "P2P group removal failed ($reason)") }
+            })
+        }.onFailure { Log.w("HostService", "P2P group removal request failed: ${it.message}") }
         stopForeground(true)
         unregisterP2pRecoveryReceiver()
         stopSelf()
@@ -928,6 +1018,7 @@ class HostService : Service() {
             Log.w("HostService", "onDestroy without a user stop — system reclaim; keeping flag+watchdog for restore")
         }
         stateEpoch.incrementAndGet()
+        isServiceRunning = false
         stateHandler.removeCallbacksAndMessages(null)
         stopProxyLocked()
         // (connected to the peer's hotspot, sharing off) must stay receivable.

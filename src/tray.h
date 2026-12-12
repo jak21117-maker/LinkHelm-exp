@@ -53,11 +53,13 @@ public:
 
 private:
     static LRESULT CALLBACK IconProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+    bool ShowMenu(POINT pt);   // v0.8.1: shared by legacy + v4 paths
 
     HWND hwnd_ = nullptr;
     HINSTANCE inst_ = nullptr;
     NOTIFYICONDATAW nid_{};
     bool installed_ = false;
+    bool owns_icon_ = false;   // v0.8.1: brand icon needs DestroyIcon
     bool lang_zh_ = false;
     CRITICAL_SECTION lock_{};
     TrayAction pending_ = TrayAction::None;

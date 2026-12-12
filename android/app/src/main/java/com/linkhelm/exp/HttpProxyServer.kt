@@ -6,13 +6,18 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.ServerSocket
+import java.nio.channels.ServerSocketChannel
+import java.nio.channels.SocketChannel
 import java.net.Socket
 import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
@@ -38,7 +43,7 @@ import kotlin.concurrent.thread
  *    is carried. UDP/games/QUIC bypass it (use the Connect tab for those).
  *  - Same client allow-list policy as the SOCKS5 server (loopback + P2P /24).
  */
-class HttpProxyServer(
+internal class HttpProxyServer(
     private val port: Int = 8081,
     private val bindAddress: String = "0.0.0.0",
     private val allowedClientRanges: List<String> = emptyList(),
@@ -47,11 +52,38 @@ class HttpProxyServer(
     private val blockedClients: Set<String> = emptySet(),
     private val connectTimeoutMs: Int = 15_000,
     private val handshakeTimeoutMs: Int = 15_000,
+    private val sharedIo: NioRelayPool? = null,
 ) {
     private val running = AtomicBoolean(false)
-    private var serverSocket: ServerSocket? = null
-    private var acceptThread: Thread? = null
-    private var executor: ExecutorService? = null
+    private val ownerLock = Any()
+    private val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
+    private val io = sharedIo ?: NioRelayPool()
+    @Volatile private var serverSocket: ServerSocket? = null
+    @Volatile private var acceptThread: Thread? = null
+    @Volatile private var executor: ExecutorService? = null
+
+    private fun track(socket: Socket): Boolean = synchronized(ownerLock) {
+        if (!running.get() || activeSockets.size>=256) false else { activeSockets.add(socket); true }
+    }
+
+    private fun closeTracked(socket: Socket) {
+        tryClose(socket)
+        activeSockets.remove(socket)
+    }
+
+    private fun openUpstream(host: String, port: Int, readTimeout: Int): Socket {
+        val socket = SocketChannel.open().socket()
+        if (!track(socket)) { tryClose(socket); throw SocketException("HTTP proxy stopping") }
+        try {
+            socket.tcpNoDelay = true
+            socket.connect(InetSocketAddress(host, port), connectTimeoutMs)
+            socket.soTimeout = readTimeout
+            return socket
+        } catch (error: Throwable) {
+            closeTracked(socket)
+            throw error
+        }
+    }
     private val startLatch = CountDownLatch(1)
 
     /** Non-null after a successful start; the OS-assigned port (== [port] unless 0). */
@@ -62,36 +94,69 @@ class HttpProxyServer(
     fun start() {
         require(port in 0..65535) { "invalid http proxy port: $port" }
         allowedClientRanges.forEach { require(parseCidr(it) != null) { "invalid CIDR range: $it" } }
-        if (!running.compareAndSet(false, true)) return
-        acceptThread = thread(name = "HttpProxy-Accept", isDaemon = true) { acceptLoop() }
+        synchronized(ownerLock) {
+            if (!running.compareAndSet(false, true)) return
+            try { if(sharedIo==null)io.resize(NioRelayPool.NORMAL) } catch(e: Exception) { running.set(false);io.stop();startLatch.countDown();return }
+            acceptThread = thread(name = "HttpProxy-Accept", isDaemon = true) { acceptLoop() }
+        }
     }
 
     fun stop() {
-        if (!running.compareAndSet(true, false)) return
-        try {
-            serverSocket?.close()
-        } catch (_: IOException) {
-        }
+        synchronized(ownerLock) { running.set(false) }
+        try { serverSocket?.close() } catch (_: IOException) {}
         acceptThread?.interrupt()
+        activeSockets.toTypedArray().forEach { tryClose(it) }
         executor?.shutdownNow()
+        if(sharedIo==null)io.stop() else io.wakeAll()
     }
 
-    fun awaitStarted(timeoutMs: Long = 5_000L): Boolean = startLatch.await(timeoutMs, TimeUnit.MILLISECONDS)
+    fun awaitStarted(timeoutMs: Long = 5_000L): Boolean =
+        startLatch.await(timeoutMs, TimeUnit.MILLISECONDS) && running.get() && listeningPort >= 0
 
+    internal fun awaitStopped(timeoutMs: Long = 8_000L): Boolean {
+        val deadline = elapsedRealtimeMs() + timeoutMs.coerceAtLeast(0L)
+        fun left() = (deadline - elapsedRealtimeMs()).coerceAtLeast(0L)
+        fun join(t: Thread?): Boolean {
+            if (t == null || !t.isAlive) return true
+            if (t === Thread.currentThread() || left() == 0L) return false
+            t.join(left().coerceAtLeast(1L)); return !t.isAlive
+        }
+        if (running.get()) return false
+        return try {
+            if (!join(acceptThread)) return false
+            if (executor?.awaitTermination(left(), TimeUnit.MILLISECONDS) == false) return false
+            if(sharedIo==null && !io.awaitStopped(left()))return false
+            while(activeSockets.isNotEmpty() && left()>0L)Thread.sleep(minOf(20L,left()))
+            activeSockets.isEmpty()
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt(); false
+        }
+    }
 
     private fun acceptLoop() {
         var pool: ExecutorService? = null
+        var localSocket: ServerSocket? = null
         try {
-            val socket = ServerSocket()
+            val socket = ServerSocketChannel.open().socket().also { localSocket = it }
             socket.reuseAddress = true
             socket.bind(InetSocketAddress(bindAddress, port), 64)
-            serverSocket = socket
-            listeningPort = socket.localPort
-            pool = Executors.newCachedThreadPool { r ->
-                Thread(r, "HttpProxy-Worker").apply { isDaemon = true }
+            val newPool = ThreadPoolExecutor(0,32,30L,TimeUnit.SECONDS,SynchronousQueue<Runnable>(),
+                { r -> Thread(r,"HttpProxy-Dial").apply { isDaemon=true } },ThreadPoolExecutor.AbortPolicy())
+            pool = newPool
+            val published = synchronized(ownerLock) {
+                if (!running.get()) false else {
+                    serverSocket = socket
+                    listeningPort = socket.localPort
+                    executor = newPool
+                    true
+                }
             }
-            executor = pool
             startLatch.countDown()
+            if (!published) {
+                try { socket.close() } catch (_: IOException) {}
+                newPool.shutdownNow()
+                return
+            }
             LogCompat.d("HttpProxyServer", "HTTP proxy listening on 0.0.0.0:$listeningPort (ranges=$allowedClientRanges)")
 
             while (running.get() && !socket.isClosed) {
@@ -109,23 +174,24 @@ class HttpProxyServer(
                     tryClose(client)
                     continue
                 }
-                val exec = pool ?: break
-                exec.execute {
-                    try {
-                        handleClient(client)
-                    } catch (_: Throwable) {
-                        // worker must never take down the accept loop
+                if (!track(client)) { tryClose(client); if (!running.get()) break else continue }
+                try {
+                    newPool.execute {
+                        var handedOff=false
+                        try { handedOff=handleClient(client) }
+                        catch (_: Throwable) { /* isolate this client */ }
+                        finally { if(!handedOff)closeTracked(client) }
                     }
-                }
+                } catch (_: RejectedExecutionException) { closeTracked(client) }
             }
         } catch (error: Throwable) {
-            LogCompat.e("HttpProxyServer", "HTTP proxy failed to start", error)
+            if (running.get()) LogCompat.e("HttpProxyServer", "HTTP proxy failed to start", error)
             startLatch.countDown()
-            running.set(false)
+            stop()
             pool?.shutdownNow()
         } finally {
             try {
-                serverSocket?.close()
+                localSocket?.close()
             } catch (_: IOException) {
             }
         }
@@ -141,44 +207,53 @@ class HttpProxyServer(
         }
     }
 
-    private fun handleClient(client: Socket) {
+    private fun handleClient(client: Socket): Boolean {
         client.tcpNoDelay = true
         client.soTimeout = handshakeTimeoutMs
-        client.use { c ->
+        val c=client
+        run {
             val reader = c.getInputStream()
             val out = c.getOutputStream()
             // A client may issue several requests on one connection (keep-alive);
             // serve them sequentially until idle timeout or EOF.
             while (running.get()) {
-                val requestLine = readLine(reader) ?: return
+                val requestLine = readLine(reader) ?: return false
                 if (requestLine.isBlank()) continue
                 val parts = requestLine.split(" ")
                 if (parts.size < 3) {
                     out.writeBadRequest("malformed request line")
-                    return
+                    return false
                 }
                 val method = parts[0].uppercase(Locale.US)
                 when {
                     method == "CONNECT" -> {
                         // drain the rest of the CONNECT request (headers + blank line) so
                         // no request bytes leak into the tunnel data stream
+                        // v0.8.1: bound the drain — a slow client could send
+                        // endless non-empty header lines and hold a worker
+                        // forever (each line only resets the read timeout).
+                        var drained = 0
                         while (true) {
                             val headerLine = readLine(reader) ?: break
                             if (headerLine.isEmpty()) break
+                            if (++drained > 100) {
+                                out.writeBadRequest("too many request headers")
+                                return false
+                            }
                         }
-                        handleConnect(c, parts[1])
-                        return // tunnel owns the socket end-to-end
+                        return handleConnect(c, parts[1])
                     }
                     method in HTTP_METHODS -> {
-                        if (!handlePlainRequest(c, reader, out, requestLine)) return
+                        if (!handlePlainRequest(reader, out, requestLine)) return false
                     }
                     else -> {
                         out.writeBadRequest("unsupported method $method")
-                        return
+                        return false
                     }
                 }
             }
         }
+        return false
     }
 
     /**
@@ -188,37 +263,47 @@ class HttpProxyServer(
      * the response stream ends — every mainstream HTTP stack re-connects for
      * the next request, so this keeps the handler dead simple and leak-free.
      */
-    private fun handlePlainRequest(client: Socket, reader: InputStream, out: OutputStream, requestLine: String): Boolean {
+    private fun handlePlainRequest(reader: InputStream, out: OutputStream, requestLine: String): Boolean {
         val headers = mutableMapOf<String, String>()
-        var contentLength = 0
+        var contentLength = -1
+        var contentLengthCount = 0
+        // v0.8.1: header count bound — the map used to grow without limit
+        // (slowloris-style clients could OOM the proxy worker).
+        var headerCount = 0
         while (true) {
             val line = readLine(reader) ?: return false
             if (line.isEmpty()) break
+            if (++headerCount > 100) {
+                out.writeBadRequest("too many request headers")
+                return false
+            }
             val idx = line.indexOf(':')
             if (idx <= 0) continue
             val name = line.substring(0, idx).trim()
-            val value = line.substring(idx + 1).trim()
+            // v0.8.1: strip stray CR/LF/NUL from the value before forwarding
+            // (readLine only strips the trailing newline; a value with an
+            // embedded CR is a request-smuggling primitive for lenient origins).
+            val value = line.substring(idx + 1).trim().filter { it != '\r' && it != '\n' }
             headers[name.lowercase(Locale.US)] = value
-            if (name.equals("content-length", ignoreCase = true)) contentLength = value.toIntOrNull() ?: 0
-        }
-        // so POST/PUT hung until timeout (origin waited for bytes never sent).
-        // Keeping the body also leaves the keep-alive stream in a clean state.
-        var body: ByteArray? = null
-        if (contentLength > 0) {
-            val buf = ByteArrayOutputStream(contentLength)
-            var remaining = contentLength
-            val chunk = ByteArray(8 * 1024)
-            while (remaining > 0) {
-                val n = reader.read(chunk, 0, minOf(chunk.size.toLong(), remaining.toLong()).toInt())
-                if (n < 0) return false
-                buf.write(chunk, 0, n)
-                remaining -= n
+            if (name.equals("content-length", ignoreCase = true)) {
+                contentLength = value.toIntOrNull() ?: -1
+                contentLengthCount++
             }
-            body = buf.toByteArray()
         }
+        // v1.0.0 (review A03): validate the body contract BEFORE touching the
+        // body — the old code buffered the declared length in memory first
+        // (client-controlled size, copied again by toByteArray) and only then
+        // noticed an unsupported Transfer-Encoding.
         if (headers.containsKey("transfer-encoding")) {
-            // chunked bodies are not supported by this minimal forwarder
             out.writeBadRequest("Transfer-Encoding not supported by this proxy")
+            return false
+        }
+        if (contentLength > MAX_BODY_BYTES) {
+            out.writeBadRequest("request body too large")
+            return false
+        }
+        if (contentLengthCount > 1 || contentLength < -1) {
+            out.writeBadRequest("invalid Content-Length")
             return false
         }
 
@@ -229,14 +314,12 @@ class HttpProxyServer(
             }
 
         val upstream = try {
-            Socket().apply {
-                tcpNoDelay = true
-                connect(InetSocketAddress(target.first, target.second), connectTimeoutMs)
-                soTimeout = handshakeTimeoutMs
-            }
+            openUpstream(target.first, target.second, handshakeTimeoutMs)
         } catch (error: IOException) {
-            LogCompat.w("HttpProxyServer", "upstream connect failed ${target.first}:${target.second}: ${error.message}")
-            out.writeBadGateway()
+            if (running.get()) {
+                LogCompat.w("HttpProxyServer", "upstream connect failed ${target.first}:${target.second}: ${error.message}")
+                out.writeBadGateway()
+            }
             return false
         }
 
@@ -251,65 +334,75 @@ class HttpProxyServer(
                     if (name in HOP_BY_HOP || name == "host") return@forEach
                     if (name == "connection" || name == "proxy-connection") return@forEach
                     if (name == "keep-alive") return@forEach
+                    // v0.8.1: proxy credentials must never reach the origin.
+                    if (name == "proxy-authorization" || name == "proxy-authenticate") return@forEach
                     if (name == "content-length") return@forEach // body already drained; re-add below
                     upOut.write("$name: $value\r\n".toByteArray())
                 }
                 upOut.write("Host: ${headers["host"] ?: "${target.first}:${target.second}"}\r\n".toByteArray())
                 if (contentLength > 0) upOut.write("Content-Length: $contentLength\r\n".toByteArray())
                 upOut.write("Connection: close\r\n\r\n".toByteArray())
-                // v1.4.4: actually send the captured request body
-                body?.let { upOut.write(it) }
+                // v1.0.0 (review A03): stream the body in bounded 8 KiB
+                // chunks instead of buffering a client-declared size. A
+                // truncated body is an explicit failure on BOTH sides — the
+                // origin never receives a Content-Length it cannot satisfy.
+                if (contentLength > 0) {
+                    val chunk = ByteArray(8 * 1024)
+                    var remaining = contentLength
+                    while (remaining > 0) {
+                        val want = minOf(chunk.size.toLong(), remaining.toLong()).toInt()
+                        val n = reader.read(chunk, 0, want)
+                        if (n < 0) throw IOException("client closed mid-body ($remaining bytes missing)")
+                        upOut.write(chunk, 0, n)
+                        remaining -= n
+                    }
+                }
                 upOut.flush()
                 // request fully forwarded; go straight to relaying the response
                 // until the server closes.
-                pumpUntilEof(up.getInputStream(), out)
+                copyResponseUntilEof(up.getInputStream(), out)
             }
         } catch (error: IOException) {
-            LogCompat.w("HttpProxyServer", "relay error: ${error.message}")
+            if (running.get()) LogCompat.w("HttpProxyServer", "relay error: ${error.message}")
             return false
-        }
+        } finally { closeTracked(upstream) }
         // close the client side; the next keep-alive request opens a new connection
         return false
     }
 
     /** CONNECT host:port — raw bidirectional tunnel after a 200 reply. */
-    private fun handleConnect(client: Socket, authority: String) {
+    private fun handleConnect(client: Socket, authority: String): Boolean {
         val idx = authority.lastIndexOf(':')
         if (idx <= 0) {
             client.getOutputStream().writeBadRequest("bad CONNECT authority")
-            return
+            return false
         }
         val host = authority.substring(0, idx)
         val port = authority.substring(idx + 1).toIntOrNull()
         if (port == null || port !in 1..65535) {
             client.getOutputStream().writeBadRequest("bad CONNECT port")
-            return
+            return false
         }
+        val ticket=io.reserve() ?: run { client.getOutputStream().writeBadGateway();return false }
         val upstream = try {
-            Socket().apply {
-                tcpNoDelay = true
-                connect(InetSocketAddress(host, port), connectTimeoutMs)
-                soTimeout = 0 // tunnel may idle; rely on caller-side timeouts
-            }
+            openUpstream(host, port, 0)
         } catch (error: IOException) {
-            LogCompat.w("HttpProxyServer", "CONNECT $host:$port failed: ${error.message}")
-            try {
-                client.getOutputStream().writeBadGateway()
-            } catch (_: IOException) {
+            if (running.get()) {
+                LogCompat.w("HttpProxyServer", "CONNECT $host:$port failed: ${error.message}")
+                try { client.getOutputStream().writeBadGateway() } catch (_: IOException) {}
             }
-            return
+            ticket.close();return false
         }
+        var handedOff=false
         try {
             client.getOutputStream().write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray())
             client.getOutputStream().flush()
-            client.soTimeout = 0
-            bidirectionalPump(client, upstream)
-            LogCompat.d("HttpProxyServer", "CONNECT tunnel closed $host:$port")
-        } catch (_: IOException) {
-        } finally {
-            tryClose(upstream)
-            tryClose(client)
-        }
+            val a=client.channel ?: return false
+            val b=upstream.channel ?: return false
+            handedOff=io.submitReserved(ticket,a,b,{10_800_000L}) { _ -> closeTracked(upstream);closeTracked(client) }
+            return handedOff
+        } catch (_: IOException) { return false }
+        finally { ticket.close();if(!handedOff)closeTracked(upstream) }
     }
 
     private fun resolveTarget(requestLine: String, hostHeader: String?): Pair<String, Int>? {
@@ -341,25 +434,7 @@ class HttpProxyServer(
         return if (uri.startsWith("/")) uri else "/$uri"
     }
 
-    private fun bidirectionalPump(a: Socket, b: Socket) {
-        val t1 = thread(name = "HttpProxy-Pump", isDaemon = true) {
-            try {
-                pumpUntilEof(a.getInputStream(), b.getOutputStream())
-            } catch (_: IOException) {
-            } finally {
-                tryClose(b) // unblock the reverse pump
-            }
-        }
-        try {
-            pumpUntilEof(b.getInputStream(), a.getOutputStream())
-        } catch (_: IOException) {
-        } finally {
-            t1.interrupt()
-            tryClose(a)
-        }
-    }
-
-    private fun pumpUntilEof(input: InputStream, output: OutputStream) {
+    private fun copyResponseUntilEof(input: InputStream, output: OutputStream) {
         val buf = ByteArray(64 * 1024)
         while (true) {
             val n = try {
@@ -422,6 +497,10 @@ class HttpProxyServer(
 
     private companion object {
         val HTTP_METHODS = setOf("GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH")
+        // v1.0.0 (review A03): hard cap on a buffered request body. Larger
+        // uploads are refused up front (413-style bad request) instead of
+        // letting a client-declared Content-Length drive the allocation.
+        const val MAX_BODY_BYTES = 32 * 1024 * 1024
         val HOP_BY_HOP = setOf("te", "trailers", "upgrade", "via")
     }
 }

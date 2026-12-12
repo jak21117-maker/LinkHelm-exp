@@ -92,7 +92,7 @@ bool ParseArgs(int argc, char** argv, Context* ctx, std::string* error) {
         if (error) *error = "help";
         return false;
     }
-    if (ctx->command != "socks5" && ctx->command != "fast-ab" &&
+    if (ctx->command != "socks5" &&
         ctx->command != "health" && ctx->command != "driver" &&
         ctx->command != "all") {
         if (error) *error = "unknown subcommand: " + ctx->command;

@@ -201,8 +201,16 @@ object UdpProbe {
             if (!readFully(input, portBuf)) return RelayResult(false, null, "assoc_port_incomplete")
             val relayPort = u16(portBuf, 0)
             if (relayPort <= 0) return RelayResult(false, null, "assoc_port_invalid")
-            val relayHost = if (bnd.all { it == 0.toByte() }) socksHost
-                            else InetAddress.getByAddress(bnd).hostAddress ?: socksHost
+            // v0.8.1: ATYP=3 is a DOMAIN — interpret the bytes as a hostname.
+            // The old code handed the raw domain bytes to getByAddress(),
+            // which only accepts 4/16-byte addresses and threw
+            // UnknownHostException for every legitimate domain-typed reply.
+            val relayHost = when {
+                head[3].toInt() == 0x03 && bnd.isNotEmpty() ->
+                    String(bnd, Charsets.US_ASCII)
+                bnd.all { it == 0.toByte() } -> socksHost
+                else -> InetAddress.getByAddress(bnd).hostAddress ?: socksHost
+            }
 
             relay = DatagramSocket()
             val relayAddr = InetAddress.getByName(relayHost)
